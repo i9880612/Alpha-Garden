@@ -1272,6 +1272,22 @@ class BacktestSourceAllocationTests(unittest.TestCase):
             self.assertEqual([item.parent_task_id for item in allocation.signal_improvements],
                              [f"branch-{merging}"])
 
+    def test_a_qualified_parent_skips_structural_reframes_outside_sc_repair(self) -> None:
+        from generation.transformations import GROUP_RELATIVE_REFRAME
+        def families(counts):
+            allocation = self._allocate(
+                requested_count=4, minimum_exploration_count=2,
+                sources=(self._source("root-q", "branch-q", sum(counts.values()), stage=QUALIFIED_EVOLUTION_STAGE,
+                                      families=QUALIFIED_EVOLUTION_FAMILIES, family_counts=counts,
+                                      self_correlation=None),),
+                settings=(self._settings("branch-q", risk=None),),
+                targets=(self._branch_targets("branch-q", ()),),
+            )
+            return [item.candidate_family for item in allocation.signal_improvements]
+        self.assertEqual(families({GROUP_RELATIVE_REFRAME: 5}), [])
+        self.assertEqual(set(families({GROUP_RELATIVE_REFRAME: 5, SINGLE_WINDOW_MUTATION: 5})),
+                         {SINGLE_WINDOW_MUTATION})
+
     def test_qualified_lineage_cannot_exceed_its_last_remaining_attempt(self) -> None:
         allocation = self._allocate(
             requested_count=8,
@@ -1749,6 +1765,21 @@ class PrescribedFamilyOrderTests(unittest.TestCase):
                 use_preference=False, prescribed=(TEMPORAL_PERSISTENCE_REFRAME,),
             )
             self.assertEqual(order[0], COMBO_ENHANCEMENT)
+
+
+
+
+class QualifiedEvolutionFamilyTests(unittest.TestCase):
+    def test_qualified_parents_get_targeted_improvements_only(self) -> None:
+        from generation.combo_enhancement import COMBO_ENHANCEMENT
+        from generation.internal_edits import INTERNAL_FIELD_REPLACEMENT
+        from generation.transformations import STRUCTURAL_TRANSFORMATION_FAMILIES
+        from selection.allocations import QUALIFIED_QUALITY_FAMILIES, _QUALIFIED_SC_ONLY_FAMILIES
+        self.assertEqual(QUALIFIED_QUALITY_FAMILIES[0], COMBO_ENHANCEMENT)
+        for family in (*STRUCTURAL_TRANSFORMATION_FAMILIES, INTERNAL_FIELD_REPLACEMENT):
+            self.assertNotIn(family, QUALIFIED_QUALITY_FAMILIES)
+            # Kept only for self-correlation repair of a qualified parent.
+            self.assertIn(family, _QUALIFIED_SC_ONLY_FAMILIES)
 
 
 if __name__ == "__main__":

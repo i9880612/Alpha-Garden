@@ -7,7 +7,12 @@ import math
 from generation.combo_enhancement import COMBO_ENHANCEMENT_FAMILIES
 from generation.decay_ladder import DECAY_LADDER_FAMILIES
 from generation.polishing import POLISHING_FAMILIES
-from generation.internal_edits import INTERNAL_EDIT_FAMILIES
+from generation.internal_edits import (
+    INTERNAL_EDIT_FAMILIES,
+    INTERNAL_FIELD_REPLACEMENT,
+    INTERNAL_LAYER_REMOVAL,
+    INTERNAL_OPERATOR_REPLACEMENT,
+)
 from generation.self_correlation import (
     SELF_CORRELATION_REPAIR_FAMILIES,
     SELF_CORRELATION_LIGHT_FAMILIES,
@@ -57,14 +62,28 @@ MAX_QUALIFIED_EVOLUTION_BACKTESTS_PER_LINEAGE = 2
 # cycle's learning, instead of a parent's whole allowance. Unused slots go to exploration.
 MAX_FAMILY_ATTEMPTS_PER_PARENT_PER_CYCLE = 3
 INITIAL_SC_TRIALS_PER_FAMILY = 2
-QUALIFIED_EVOLUTION_FAMILIES = (
+# A qualified parent already passes every check: its work is to raise Sharpe and
+# Fitness, not to look for a new idea. Over six focused-optimization runs (10-22..23)
+# combos lifted 75% of parents (median +0.18 Fitness) and parameter edits about a
+# quarter, while structural reframes and field swaps lifted 0-9% (median -0.2 to -0.9);
+# those stay with unqualified parents in ordinary research, and with a qualified parent
+# only as self-correlation repair (a heavy SC conflict calls for reworking the signal).
+QUALIFIED_QUALITY_FAMILIES = (
     *COMBO_ENHANCEMENT_FAMILIES,
-    *INTERNAL_EDIT_FAMILIES,
+    INTERNAL_OPERATOR_REPLACEMENT,
+    INTERNAL_LAYER_REMOVAL,
     *POLISHING_FAMILIES,
-    *STRUCTURAL_TRANSFORMATION_FAMILIES,
-    *SELF_CORRELATION_REPAIR_FAMILIES,
     *DECAY_LADDER_FAMILIES,
 )
+QUALIFIED_EVOLUTION_FAMILIES = (
+    *QUALIFIED_QUALITY_FAMILIES,
+    INTERNAL_FIELD_REPLACEMENT,
+    *STRUCTURAL_TRANSFORMATION_FAMILIES,
+    *SELF_CORRELATION_REPAIR_FAMILIES,
+)
+_QUALIFIED_SC_ONLY_FAMILIES = frozenset(
+    set(QUALIFIED_EVOLUTION_FAMILIES) - set(QUALIFIED_QUALITY_FAMILIES)
+    - set(SELF_CORRELATION_REPAIR_FAMILIES))
 IMPROVEMENT_FAMILIES_BY_STAGE = {
     STRUCTURAL_EVOLUTION_STAGE: (*STRUCTURAL_TRANSFORMATION_FAMILIES, *INTERNAL_EDIT_FAMILIES,
                                  *DECAY_LADDER_FAMILIES),
@@ -579,7 +598,9 @@ def _round_robin_roots(
                             allowed_self_correlation_families(source.self_correlation)
                             if prefer_sc_repair
                             else tuple(f for f in _candidate_families_for_target(target, source)
-                                       if f not in SELF_CORRELATION_REPAIR_FAMILIES)
+                                       if f not in SELF_CORRELATION_REPAIR_FAMILIES
+                                       and not (source.stage == QUALIFIED_EVOLUTION_STAGE
+                                                and f in _QUALIFIED_SC_ONLY_FAMILIES))
                         ),
                         attempted_by_family={
                             item.family: attempted_by_family[

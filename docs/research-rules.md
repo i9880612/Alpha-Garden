@@ -10,6 +10,8 @@ The target is the platform's **Spectacular** grade. Optimization tries to improv
 
 - **Normal research**: explore new formulas, mutate existing ones and handle SC, split by the percentages in the run configuration.
 - **Focused optimization** (`run -opt`): only continues active parents that fully passed checks, are not yet top-graded and still have attempts left.
+- A parent that already passes every check only gets mutations **aimed at raising Sharpe and Fitness**: combo enhancement (including lineage merges, first), window changes, operator swaps, layer removal and the decay ladder (turnover >30%). Structural mutations (group reframes, smoothing, level-to-change, complementary fields, field swaps, distribution stabilization) stay with parents that have not qualified, and with qualified parents only as SC repair (over six focused runs they lifted 0–9% of parents, combos 75%).
+- Parent and child always share the same backtest settings, so every gain or loss traces back to the formula change itself.
 
 Both modes share the same attempt budgets; switching modes resets nothing.
 
