@@ -53,6 +53,11 @@ MAX_COMPANIONS = 60
 MERGE_GRADES = frozenset({"GOOD", "EXCELLENT", "SPECTACULAR"})
 MERGE_MIN_FITNESS = 2.0
 MAX_MERGES_PER_CYCLE = 10
+# Merges whose two sides already hold this many additive signal terms between them are
+# not planned: parent + partner curves stop predicting the child once both are mixes
+# themselves (10-23: 3 + 3 terms, expected 2.6, got 1.98 below its parent), and each
+# further layer adds fit to the past more than a new idea.
+MAX_MERGE_TERMS = 4
 MAX_LINEAGES_PER_COMPANION = 3
 # The platform's self-correlation line: above it two alphas block each other at submission.
 MAX_CROSS_LINEAGE_CORRELATION = 0.7
@@ -84,7 +89,7 @@ def load_combo_enhancement_leaves(
         return ComboEnhancementPlan({})
     companions = _companions(connection, account_scope)
     lineage = _lineage_roots(mutations)
-    merge_sources = _merge_sources(connection, account_scope, lineage)
+    merge_sources, lineage_peaks = _merge_sources(connection, account_scope, lineage)
     if not companions and not merge_sources:
         return ComboEnhancementPlan({})
     parent_pnl = _daily_series(connection, account_scope,
@@ -146,7 +151,9 @@ def load_combo_enhancement_leaves(
             references.add(_predicted(daily, companion_by_id[leaf.companion_alpha_id].daily_pnl,
                                       leaf.sign, leaf.weight), root)
         if (merges < MAX_MERGES_PER_CYCLE and (result.grade or "").upper() in MERGE_GRADES
-                and parent.task.platform_alpha_id not in merged_alphas):
+                and parent.task.platform_alpha_id not in merged_alphas
+                # Only a lineage's best alpha merges: a weaker sibling's merge would trail it.
+                and lineage_peaks.get(root) == parent.task.platform_alpha_id):
             parent_signal = EnhancementSignal(parent.task.platform_alpha_id, expression, daily,
                 BacktestMetrics(result.sharpe, result.fitness, result.returns, result.turnover))
             partners = tuple(
@@ -154,6 +161,7 @@ def load_combo_enhancement_leaves(
                 if source_root != root and alpha_id not in merged_alphas
                 and alpha_id != parent.task.platform_alpha_id
                 and parent.task.task_id not in used[alpha_id]
+                and additive_terms(expression) + additive_terms(source.expression) <= MAX_MERGE_TERMS
                 # The stronger side is the parent, so a pair is planned once.
                 and _stronger(parent_signal.metrics, alpha_id, source.metrics,
                               parent.task.platform_alpha_id))
@@ -277,9 +285,31 @@ def _reference_curves(connection: sqlite3.Connection, account_scope: str, lineag
     return curves
 
 
-def _merge_sources(connection: sqlite3.Connection, account_scope: str,
-                   lineage) -> dict[str, tuple[EnhancementSignal, str]]:
-    """Qualified GOOD-or-better alphas that are not submitted: alpha id -> (signal, lineage root)."""
+_TERM_WRAPPERS = frozenset({"zscore", "normalize", "scale", "rank", "quantile", "winsorize"})
+
+
+def additive_terms(expression) -> int:
+    """Signal terms summed in a formula, looking through reshapers and constant weights."""
+    from generation.formula import Binary, Call, Literal, Prefix
+    if isinstance(expression, Binary) and expression.operator in {"+", "-"}:
+        return additive_terms(expression.left) + additive_terms(expression.right)
+    if isinstance(expression, Binary) and expression.operator == "*":
+        if isinstance(expression.left, Literal):
+            return additive_terms(expression.right)
+        if isinstance(expression.right, Literal):
+            return additive_terms(expression.left)
+    if isinstance(expression, Prefix) and expression.operator == "-":
+        return additive_terms(expression.operand)
+    if (isinstance(expression, Call) and expression.operator in _TERM_WRAPPERS
+            and len(expression.arguments) == 1 and expression.arguments[0].name is None):
+        return additive_terms(expression.arguments[0].value)
+    return 1
+
+
+def _merge_sources(connection: sqlite3.Connection, account_scope: str, lineage
+                   ) -> tuple[dict[str, tuple[EnhancementSignal, str]], dict[str, str]]:
+    """Qualified GOOD-or-better alphas that are not submitted: alpha id -> (signal, lineage root),
+    plus each lineage's best such alpha (root -> alpha id)."""
     submitted = {reference.platform_alpha_id
                  for reference in list_platform_submitted_alphas(connection, account_scope=account_scope)}
     rows = []
@@ -296,6 +326,9 @@ def _merge_sources(connection: sqlite3.Connection, account_scope: str,
         if (row is not None and row[2] and row[2] not in submitted
                 and (row[7] or "").upper() in MERGE_GRADES and None not in row[3:7]):
             rows.append(row)
+    peaks: dict[str, str] = {}
+    for row in sorted(rows, key=lambda row: (-abs(row[4]), -abs(row[3]), row[2])):
+        peaks.setdefault(lineage(row[0]), row[2])
     series = _daily_series(connection, account_scope, frozenset(row[2] for row in rows))
     # One alpha per idea: the best Fitness, then the plainest formula (a near-copy such
     # as zscore(zscore(normalize(x))+...) adds nothing but length to a merge).
@@ -315,7 +348,7 @@ def _merge_sources(connection: sqlite3.Connection, account_scope: str,
         sources[alpha_id] = (EnhancementSignal(alpha_id, expression, daily,
                                                BacktestMetrics(sharpe, fitness, returns, turnover)),
                              lineage(task_id))
-    return sources
+    return sources, peaks
 
 
 def _companions(connection: sqlite3.Connection, account_scope: str) -> tuple[EnhancementSignal, ...]:

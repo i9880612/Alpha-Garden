@@ -204,3 +204,25 @@ class ComboEnhancementCompanionTests(unittest.TestCase):
             self.assertTrue(accept(EnhancementPlan(1, 1.0, 1.3, 0.0, 1.3), source))
             # Fitness 1.6 * 1.2 < 2.0: not worth a merge.
             self.assertFalse(accept(EnhancementPlan(1, 1.0, 1.2, 0.0, 1.2), source))
+
+    def test_only_the_best_alpha_of_a_lineage_leads_a_merge(self):
+        with open_database(self.database_path) as connection:
+            peak = complete_candidate(connection, prepare_candidate(connection), sharpe=1.9)
+            sibling = complete_candidate(connection, prepare_candidate(connection, parent=peak), sharpe=1.8)
+            connection.execute("UPDATE backtest_results SET fitness=1.5 WHERE task_id=?",
+                               (sibling.task.task_id,))
+            complete_candidate(connection, prepare_candidate(connection), sharpe=1.5)
+            sibling = next(s for s in __import__("persistence.backtests", fromlist=["x"])
+                           .list_completed_backtests(connection) if s.task.task_id == sibling.task.task_id)
+            self.assertEqual(self._merge_calls(connection, sibling), [])
+            self.assertEqual(len(self._merge_calls(connection, peak)), 1)
+
+
+def test_additive_terms_look_through_reshapers_and_weights():
+    from execution.combo_enhancement import additive_terms
+    def terms(formula):
+        return additive_terms(parse_formula(formula).expression)
+    assert terms("rank(close)") == 1
+    assert terms("rank(close)+3.3*rank(open)") == 2
+    assert terms("zscore(zscore(rank(close)+3.3*rank(open))+0.18*zscore(volume))+0.1*zscore(vwap)") == 4
+    assert terms("ts_mean(close+open,5)") == 1  # inside an operator the sum is one signal

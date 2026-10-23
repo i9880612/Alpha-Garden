@@ -73,6 +73,8 @@ zscore(parent) + w * zscore(companion)
 - Only pairs expected at Fitness ≥ 2.0 (around EXCELLENT) are tried; the higher-Sharpe side leads and the other joins at its weight.
 - Qualified alphas are first grouped into ideas (correlation > 0.7); each idea is represented by its best-Fitness, plainest formula.
 - Each alpha joins at most one merge per cycle, with at most 10 merges per cycle.
+- Only a lineage's best-Fitness alpha leads a merge; weaker versions in the same lineage do not merge.
+- Pairs holding more than 4 signal terms between them are not merged: once both sides are mixes, adding their return curves stops predicting the child (one expected 2.6 came out at 1.98), and further layers mostly fit the past.
 - A merge is checked only against **submitted alphas** and this cycle's children (skipped at ≥ 0.7), not against unsubmitted qualified alphas of other lineages: those are mostly variants of its two sources' ideas, and quality-first submission puts them behind a successful merge.
 - Local edits rarely lift an already tuned GOOD alpha, so this is focused optimization's main route to EXCELLENT; estimates lean optimistic and real backtests decide.
 - When a qualified parent has a planned combo (including a lineage merge), the combo comes before every other mutation, after only that parent's learned action preferences.
