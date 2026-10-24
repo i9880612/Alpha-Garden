@@ -42,12 +42,22 @@ class FormulaLogicTests(unittest.TestCase):
             "subtract(close,close)",
             "subtract(y=close,x=close)",
             "rank(volume+(close-close))",
+            # Fill lookbacks differ only on missing days: zero capital on 10-23.
+            "rank(-(ts_backfill(iv,lookback=22)-ts_backfill(iv,lookback=5)))",
+            "subtract(ts_backfill(iv,22),ts_backfill(iv,5))",
         )
 
         for formula in formulas:
             with self.subTest(formula=formula):
                 result = self._prepare(formula)
                 self.assertEqual(result.issue.code, "complete_cancellation")
+
+    def test_fill_lookback_is_ignored_only_for_cancellation(self) -> None:
+        self.assertEqual(self._prepare("ts_backfill(iv,22)/ts_backfill(iv,5)").issue.code, "self_division")
+        for formula in ("ts_backfill(iv,5)-ts_mean(ts_backfill(iv,5),22)",
+                        "ts_backfill(iv,5)-ts_backfill(hv,5)"):
+            with self.subTest(formula=formula):
+                self.assertIsNone(self._prepare(formula).issue)
 
     def test_rejects_formula_that_simplifies_to_constant(self) -> None:
         for formula in ("1+2", "close*0", "multiply(close,0)"):

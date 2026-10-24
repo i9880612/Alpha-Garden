@@ -96,7 +96,7 @@ def _simplify_binary(
                 code="division_by_zero",
                 location=f"{location}.right",
             )
-        if left == right:
+        if _same_up_to_fill(left, right):
             return simplified, LogicIssue(
                 code="self_division",
                 location=location,
@@ -105,7 +105,7 @@ def _simplify_binary(
             return left, None
 
     if expression.operator == "-":
-        if left == right:
+        if _same_up_to_fill(left, right):
             return _numeric_literal(Decimal(0)), LogicIssue(
                 code="complete_cancellation",
                 location=location,
@@ -175,7 +175,7 @@ def _simplify_call(
             )
         if first_issue is not None:
             return call, first_issue
-        if values[0] == values[1]:
+        if _same_up_to_fill(values[0], values[1]):
             return call, LogicIssue(code="self_division", location=location)
         if _is_one(values[1]):
             return values[0], None
@@ -190,7 +190,7 @@ def _simplify_call(
     if first_issue is not None:
         return call, first_issue
     if expression.operator == "subtract" and len(values) == 2:
-        if values[0] == values[1]:
+        if _same_up_to_fill(values[0], values[1]):
             return _numeric_literal(Decimal(0)), LogicIssue(
                 code="complete_cancellation",
                 location=location,
@@ -259,6 +259,32 @@ def _known_call_values(call: Call) -> tuple[Expression, ...] | None:
     if set(assigned) != set(parameter_names):
         return None
     return tuple(assigned[name] for name in parameter_names)
+
+
+
+
+def _same_up_to_fill(left: Expression, right: Expression) -> bool:
+    """Equal, or equal apart from fill lookbacks, which only differ on missing days.
+
+    ts_backfill(x,22)-ts_backfill(x,5) is zero on every day with data; the platform
+    rejected it with zero capital (2026-10-23).
+    """
+    return left == right or _without_fill_lookback(left) == _without_fill_lookback(right)
+
+
+def _without_fill_lookback(expression: Expression) -> Expression:
+    if isinstance(expression, Call):
+        arguments = tuple(CallArgument(_without_fill_lookback(argument.value), argument.name)
+                          for argument in expression.arguments)
+        if expression.operator == "ts_backfill":
+            arguments = arguments[:1]
+        return Call(expression.operator, arguments)
+    if isinstance(expression, Binary):
+        return Binary(expression.operator, _without_fill_lookback(expression.left),
+                      _without_fill_lookback(expression.right))
+    if isinstance(expression, Prefix):
+        return Prefix(expression.operator, _without_fill_lookback(expression.operand))
+    return expression
 
 
 def _are_additive_inverses(left: Expression, right: Expression) -> bool:
