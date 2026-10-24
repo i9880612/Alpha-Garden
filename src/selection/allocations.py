@@ -68,15 +68,17 @@ INITIAL_SC_TRIALS_PER_FAMILY = 2
 # quarter, while structural reframes and field swaps lifted 0-9% (median -0.2 to -0.9);
 # those stay with unqualified parents in ordinary research, and with a qualified parent
 # only as self-correlation repair (a heavy SC conflict calls for reworking the signal).
+# Operator swaps joined them on 10-23: across 96 children of qualified parents they
+# raised the grade 4% (AVERAGE and below) and 0% (GOOD and above), median -0.17/-0.34.
 QUALIFIED_QUALITY_FAMILIES = (
     *COMBO_ENHANCEMENT_FAMILIES,
-    INTERNAL_OPERATOR_REPLACEMENT,
     INTERNAL_LAYER_REMOVAL,
     *POLISHING_FAMILIES,
     *DECAY_LADDER_FAMILIES,
 )
 QUALIFIED_EVOLUTION_FAMILIES = (
     *QUALIFIED_QUALITY_FAMILIES,
+    INTERNAL_OPERATOR_REPLACEMENT,
     INTERNAL_FIELD_REPLACEMENT,
     *STRUCTURAL_TRANSFORMATION_FAMILIES,
     *SELF_CORRELATION_REPAIR_FAMILIES,
@@ -427,8 +429,16 @@ def _round_robin_roots(
     def merging(branch_task_id: str) -> bool:
         return source_by_branch[branch_task_id].has_lineage_merge
 
+    # A planned combo raised the grade of 32-55% of qualified parents, every other
+    # family at most 21%, yet on 10-23 nine of twelve parents with one got no slot: their
+    # lineage's two went to siblings ranked ahead of them. So they lead after merges.
+    def combining(branch_task_id: str) -> bool:
+        return any(capacity.family in COMBO_ENHANCEMENT_FAMILIES and capacity.available_leaf_count > 0
+                   for capacity in source_by_branch[branch_task_id].family_capacities)
+
     ranked_by_root = {
-        root_task_id: sorted(ranked, key=lambda item: 0 if merging(item[0]) else 1)
+        root_task_id: sorted(ranked, key=lambda item: (0 if merging(item[0]) else 1,
+                                                        0 if combining(item[0]) else 1))
         for root_task_id, ranked in ranked_by_root.items()
     }
     roots = tuple(

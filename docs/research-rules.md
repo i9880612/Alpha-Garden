@@ -10,7 +10,7 @@ The target is the platform's **Spectacular** grade. Optimization tries to improv
 
 - **Normal research**: explore new formulas, mutate existing ones and handle SC, split by the percentages in the run configuration.
 - **Focused optimization** (`run -opt`): only continues active parents that fully passed checks, are not yet top-graded and still have attempts left.
-- A parent that already passes every check only gets mutations **aimed at raising Sharpe and Fitness**: combo enhancement (including lineage merges, first), window changes, operator swaps, layer removal and the decay ladder (turnover >30%). Structural mutations (group reframes, smoothing, level-to-change, complementary fields, field swaps, distribution stabilization) stay with parents that have not qualified, and with qualified parents only as SC repair (over six focused runs they lifted 0–9% of parents, combos 75%).
+- A parent that already passes every check only gets mutations **aimed at raising Sharpe and Fitness**: combo enhancement (including lineage merges, first), window changes, layer removal and the decay ladder (turnover >30%). Structural mutations (group reframes, smoothing, level-to-change, complementary fields, field swaps, distribution stabilization) and operator swaps stay with parents that have not qualified, and with qualified parents only as SC repair (over six focused runs they lifted 0–9% of parents, combos 75%; operator swaps raised the grade of 0–4% of 96 qualified parents).
 - Parent and child always share the same backtest settings, so every gain or loss traces back to the formula change itself.
 
 Both modes share the same attempt budgets; switching modes resets nothing.
@@ -82,6 +82,7 @@ zscore(parent) + w * zscore(companion)
 - A merge is checked only against **submitted alphas** and this cycle's children (skipped at ≥ 0.7), not against unsubmitted qualified alphas of other lineages: those are mostly variants of its two sources' ideas, and quality-first submission puts them behind a successful merge.
 - Local edits rarely lift an already tuned GOOD alpha, so this is focused optimization's main route to EXCELLENT; estimates lean optimistic and real backtests decide.
 - When a qualified parent has a planned combo (including a lineage merge), the combo comes before every other mutation, after only that parent's learned action preferences.
+- Within a lineage's two slots per cycle, parents with a planned combo go first (after a lineage merge), so a sibling ranked ahead cannot take the slot.
 - A parent with a planned lineage merge is served first when slots are handed out, so the merge always gets a slot.
 
 ## 6. Self-correlation (SC) control

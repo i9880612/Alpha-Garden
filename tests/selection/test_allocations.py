@@ -1272,6 +1272,27 @@ class BacktestSourceAllocationTests(unittest.TestCase):
             self.assertEqual([item.parent_task_id for item in allocation.signal_improvements],
                              [f"branch-{merging}"])
 
+    def test_a_parent_with_a_planned_combo_leads_its_lineage(self) -> None:
+        from generation.combo_enhancement import COMBO_ENHANCEMENT
+        branches = tuple(f"branch-{index}" for index in range(5))
+        for combining in range(len(branches)):
+            sources = tuple(
+                self._source("root-q", branch, 4, stage=QUALIFIED_EVOLUTION_STAGE,
+                             families=QUALIFIED_EVOLUTION_FAMILIES, self_correlation=None,
+                             family_counts={COMBO_ENHANCEMENT: 1, SINGLE_WINDOW_MUTATION: 3}
+                             if index == combining else {SINGLE_WINDOW_MUTATION: 4})
+                for index, branch in enumerate(branches)
+            )
+            allocation = self._allocate(
+                requested_count=6, minimum_exploration_count=2, sources=sources,
+                settings=tuple(self._settings(branch, risk=None) for branch in branches),
+                targets=tuple(self._branch_targets(branch, ()) for branch in branches),
+                self_correlation_percent=0,
+            )
+            first = allocation.signal_improvements[0]
+            self.assertEqual((first.parent_task_id, first.candidate_family),
+                             (f"branch-{combining}", COMBO_ENHANCEMENT))
+
     def test_a_qualified_parent_skips_structural_reframes_outside_sc_repair(self) -> None:
         from generation.transformations import GROUP_RELATIVE_REFRAME
         def families(counts):
@@ -1776,7 +1797,9 @@ class QualifiedEvolutionFamilyTests(unittest.TestCase):
         from generation.transformations import STRUCTURAL_TRANSFORMATION_FAMILIES
         from selection.allocations import QUALIFIED_QUALITY_FAMILIES, _QUALIFIED_SC_ONLY_FAMILIES
         self.assertEqual(QUALIFIED_QUALITY_FAMILIES[0], COMBO_ENHANCEMENT)
-        for family in (*STRUCTURAL_TRANSFORMATION_FAMILIES, INTERNAL_FIELD_REPLACEMENT):
+        from generation.internal_edits import INTERNAL_OPERATOR_REPLACEMENT
+        for family in (*STRUCTURAL_TRANSFORMATION_FAMILIES, INTERNAL_FIELD_REPLACEMENT,
+                       INTERNAL_OPERATOR_REPLACEMENT):
             self.assertNotIn(family, QUALIFIED_QUALITY_FAMILIES)
             # Kept only for self-correlation repair of a qualified parent.
             self.assertIn(family, _QUALIFIED_SC_ONLY_FAMILIES)
