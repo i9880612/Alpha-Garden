@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import contextmanager
+from contextvars import ContextVar
 from execution.quality_research import load_quality_budgets
 
 from learning.qualified_evolution import QualifiedEvolutionRecord, assess_qualified_evolution
@@ -119,6 +121,21 @@ def _submitted_peak_snapshots(
     return tuple(snapshots)
 
 
+# One read that lists several sources plans from the same facts several times; on
+# 10-24 the ranked candidate page planned three times and passed the console's 15 s.
+_shared_plans: ContextVar[dict | None] = ContextVar("shared_submission_plans", default=None)
+
+
+@contextmanager
+def shared_submission_plans():
+    """Reuse plans within one read-only listing; facts cannot change inside it."""
+    token = _shared_plans.set({})
+    try:
+        yield
+    finally:
+        _shared_plans.reset(token)
+
+
 def load_submission_opportunity_ids(
     connection: sqlite3.Connection, *, account_scope: str,
     include_optimization: bool = False, reserved_task_id: str | None = None,
@@ -129,6 +146,23 @@ def load_submission_opportunity_ids(
     facts, never written by readers. A claimed item is reintroduced only for the
     final pre-submit guard; an uncertain submission is never retried here.
     """
+    plans = _shared_plans.get()
+    if plans is None:
+        return _plan_submission_opportunities(
+            connection, account_scope=account_scope,
+            include_optimization=include_optimization, reserved_task_id=reserved_task_id)
+    key = (id(connection), account_scope, include_optimization, reserved_task_id)
+    if key not in plans:
+        plans[key] = _plan_submission_opportunities(
+            connection, account_scope=account_scope,
+            include_optimization=include_optimization, reserved_task_id=reserved_task_id)
+    return plans[key]
+
+
+def _plan_submission_opportunities(
+    connection: sqlite3.Connection, *, account_scope: str,
+    include_optimization: bool, reserved_task_id: str | None,
+) -> tuple[str, ...]:
     passed_ids = {record.task_id for record in list_submission_checks(connection)
                   if assess_formal_check_payload(json.loads(record.payload_json)
                      if record.payload_json else None).state == "passed"}

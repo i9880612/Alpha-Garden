@@ -60,10 +60,12 @@ def select_submission_opportunities(
         return (grade, result.fitness, result.sharpe)
 
     def preserves(candidate, other):
-        if other.task.task_id == candidate.task.task_id or after(other, candidate) == "passed":
+        # A weaker formula never holds back a stronger one; checked before the
+        # correlation, which is the expensive part (10-24: 13 s for one page).
+        if other.task.task_id == candidate.task.task_id or quality(other) < quality(candidate):
             return True
-        if quality(other) < quality(candidate):
-            return True  # A weaker formula never holds back a stronger one.
+        if after(other, candidate) == "passed":
+            return True
         # Only inspect the other's submitted-reference eligibility when this
         # candidate would block it. Unknown evidence remains protected.
         task_id = other.task.task_id

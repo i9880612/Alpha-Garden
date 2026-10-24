@@ -5,7 +5,9 @@ import json
 from dataclasses import dataclass
 
 from execution.qualified_archive import consume_qualified_alpha_archive
-from execution.qualified_candidates import load_submittable_qualified_candidates, load_submission_opportunity_ids
+from execution.qualified_candidates import (
+    load_submittable_qualified_candidates, load_submission_opportunity_ids, shared_submission_plans,
+)
 from persistence.qualified_archive import list_qualified_alpha_archive
 
 from persistence.backtests import (
@@ -213,10 +215,12 @@ def list_ranked_submission_candidates(
     allowed = set(RANKED_GRADES[:RANKED_GRADES.index(minimum_grade) + 1])
     optimization_allowed = allowed & set(RANKED_GRADES[:RANKED_GRADES.index(RANKED_OPTIMIZATION_MINIMUM_GRADE) + 1])
     found: dict[str, RankedSubmissionCandidate] = {}
-    for source, grades in (("queue", allowed), ("qualified_archive", allowed), ("optimization", optimization_allowed)):
-        if not grades:
-            continue
-        for record in list_submission_candidates(connection, account_scope=account_scope, source=source):
+    with shared_submission_plans():
+        listed = tuple((source, grades, list_submission_candidates(connection, account_scope=account_scope, source=source))
+                       for source, grades in (("queue", allowed), ("qualified_archive", allowed),
+                                              ("optimization", optimization_allowed)) if grades)
+    for source, grades, records in listed:
+        for record in records:
             snapshot = _required_snapshot(connection, record.task_id)
             if record.task_id in found or snapshot.result is None or snapshot.result.grade not in grades:
                 continue

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import bisect
 import math
 import statistics
 
@@ -70,7 +71,9 @@ def _recent_calendar_start(intervals, years):
     if not intervals:
         return 0
     first_year = int(intervals[-1][1][:4]) - years + 1
-    return next((i for i, (_, end) in enumerate(intervals) if int(end[:4]) >= first_year), len(intervals))
+    # Intervals are sorted and consecutive, so their end dates ascend too: the first
+    # end in first_year or later is a binary search, not a scan per pair.
+    return bisect.bisect_left(intervals, f"{first_year:04d}", key=lambda interval: interval[1])
 
 
 def _correlation(first, second, minimum_intervals):

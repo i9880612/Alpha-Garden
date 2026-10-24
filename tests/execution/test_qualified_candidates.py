@@ -23,6 +23,26 @@ from worldquant.backtests import STANDARD_REGULAR_CHECK_NAMES
 from tests.learning.test_seed_correlation import series
 
 
+class SharedSubmissionPlanTests(unittest.TestCase):
+    def test_one_listing_plans_each_variant_once_and_never_outside_it(self):
+        from unittest.mock import patch
+        import execution.qualified_candidates as qc
+        calls = []
+        def plan(connection, **arguments):
+            calls.append(arguments["include_optimization"])
+            return ("task",)
+        connection = object()
+        with patch.object(qc, "_plan_submission_opportunities", plan):
+            with qc.shared_submission_plans():
+                for include in (False, False, True, True):
+                    self.assertEqual(qc.load_submission_opportunity_ids(
+                        connection, account_scope="a", include_optimization=include), ("task",))
+            self.assertEqual(calls, [False, True])
+            qc.load_submission_opportunity_ids(connection, account_scope="a")
+            qc.load_submission_opportunity_ids(connection, account_scope="a")
+            self.assertEqual(calls, [False, True, False, False])
+
+
 class ExhaustedQualifiedCandidatesTests(unittest.TestCase):
     def test_replaced_history_offers_lineage_peak_and_replans_after_submission(self):
         with open_database(self.database_path) as connection:

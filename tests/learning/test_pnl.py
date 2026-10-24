@@ -78,3 +78,13 @@ def test_batch_correlations_isolate_accounts_and_decisions():
     assert batch.correlation(("missing", "first"), ("account", "second"), minimum_intervals=252) is None
     fresh = PnlCorrelations((records[0], series("second", [-v for v in x])))
     assert fresh.correlation(("account", "first"), ("account", "second"), minimum_intervals=252) < -0.999
+
+
+def test_recent_calendar_start_finds_the_first_interval_ending_in_the_window():
+    from learning.pnl import _recent_calendar_start
+    intervals = tuple((f"{y}-{m:02d}-01", f"{y}-{m + 1:02d}-01") for y in range(2018, 2024) for m in (1, 6))
+    for years in (1, 2, 4, 6, 9):
+        first_year = int(intervals[-1][1][:4]) - years + 1
+        expected = next((i for i, (_, end) in enumerate(intervals) if int(end[:4]) >= first_year), len(intervals))
+        assert _recent_calendar_start(intervals, years) == expected
+    assert _recent_calendar_start((), 4) == 0
