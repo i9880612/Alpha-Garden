@@ -542,6 +542,15 @@ def collapse_stacked_reshapers(expression: Expression, *, _scale_free: bool = Tr
             if outer_name in _ORDER_RESHAPERS and inner_name in _ORDER_RESHAPERS | _AFFINE_RESHAPERS:
                 return collapse_stacked_reshapers(
                     Call(outer_name, (CallArgument(_sole_argument(inner)),)), _scale_free=_scale_free)
+            # zscore standardizes whatever per-day shift and positive scale sits inside
+            # it, and normalize re-centers an already centered zscore: both hold in any
+            # context. zscore(normalize(sales/cap)) and zscore(sales/cap) matched at 1.000
+            # as a term of a weighted sum (10-23).
+            if outer_name == "zscore" and inner_name in _AFFINE_RESHAPERS:
+                return collapse_stacked_reshapers(
+                    Call("zscore", (CallArgument(_sole_argument(inner)),)), _scale_free=_scale_free)
+            if outer_name == "normalize" and inner_name in {"zscore", "normalize"}:
+                return inner
             if _scale_free and outer_name in _AFFINE_RESHAPERS and inner_name in (
                     _ORDER_RESHAPERS | _AFFINE_RESHAPERS | {"winsorize"}):
                 return inner
@@ -647,8 +656,55 @@ def strip_root_affine(expression: Expression) -> Expression:
     return expression
 
 
+# A per-day constant added to every stock cannot change these operators' output,
+# and these pass such a constant on as another per-day constant (linear in time, or
+# clipped around the mean). So inside the first, normalize(x) is just x, and
+# rank(-x) = 1-rank(x) is just -rank(x).
+_SHIFT_INVARIANT = frozenset({
+    "rank", "quantile", "zscore", "normalize", "group_rank", "group_zscore", "group_neutralize"})
+_SHIFT_EQUIVARIANT = frozenset({"ts_mean", "ts_sum", "ts_decay_linear", "ts_delta", "winsorize"})
+
+
+def drop_per_day_shifts(expression: Expression, *, shift_free: bool = False) -> Expression:
+    """Remove per-day shifts that cannot reach the positions.
+
+    group_zscore(rank(-rank(x)),g), group_zscore(-rank(x),g) and
+    group_zscore(normalize(-rank(x)),g) backtested identically, as did
+    quantile(ts_mean(normalize(a)+1.3*rank(b),5)) and quantile(ts_mean(a+1.3*rank(b),5))
+    (10-23). The root counts as shift free only under neutralization.
+    """
+    if isinstance(expression, Prefix):
+        return Prefix(expression.operator, drop_per_day_shifts(expression.operand, shift_free=shift_free))
+    if isinstance(expression, Binary):
+        if expression.operator in {"+", "-"}:
+            keep = shift_free
+            return Binary(expression.operator, drop_per_day_shifts(expression.left, shift_free=keep),
+                          drop_per_day_shifts(expression.right, shift_free=keep))
+        left_keep = shift_free and expression.operator in {"*", "/"} and isinstance(expression.right, Literal)
+        right_keep = shift_free and expression.operator == "*" and isinstance(expression.left, Literal)
+        return Binary(expression.operator, drop_per_day_shifts(expression.left, shift_free=left_keep),
+                      drop_per_day_shifts(expression.right, shift_free=right_keep))
+    if not isinstance(expression, Call):
+        return expression
+    sole = _sole_argument(expression)
+    if shift_free and sole is not None:
+        if expression.operator == "normalize":
+            return drop_per_day_shifts(sole, shift_free=True)
+        if expression.operator == "rank" and isinstance(sole, Prefix) and sole.operator == "-":
+            return drop_per_day_shifts(Prefix("-", Call("rank", (CallArgument(sole.operand),))),
+                                       shift_free=True)
+    passes = expression.operator in _SHIFT_INVARIANT or (
+        shift_free and expression.operator in _SHIFT_EQUIVARIANT)
+    return Call(expression.operator, tuple(
+        CallArgument(drop_per_day_shifts(
+            argument.value, shift_free=passes and index == 0 and argument.name is None), argument.name)
+        for index, argument in enumerate(expression.arguments)))
+
+
 def same_signal_when_neutralized(first: Expression, second: Expression) -> bool:
-    return signal_key(strip_root_affine(first)) == signal_key(strip_root_affine(second))
+    def key(expression: Expression) -> str:
+        return signal_key(drop_per_day_shifts(strip_root_affine(expression), shift_free=True))
+    return key(first) == key(second)
 
 
 def _sole_argument(call: Call) -> Expression | None:
@@ -704,7 +760,8 @@ def _canonical_render(expression: Expression) -> str:
         if isinstance(node, Prefix):
             return Prefix(node.operator, as_rank(node.operand))
         return node
-    return render_formula(_root_affine_as_zscore(collapse_stacked_reshapers(as_rank(expression))))
+    collapsed = collapse_stacked_reshapers(as_rank(expression))
+    return render_formula(_root_affine_as_zscore(collapse_stacked_reshapers(drop_per_day_shifts(collapsed))))
 
 
 def _root_affine_as_zscore(node: Expression) -> Expression:

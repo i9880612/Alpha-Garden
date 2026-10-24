@@ -151,6 +151,50 @@ class StructuralTransformationTests(unittest.TestCase):
         self.assertFalse(same_signal(parent, child))
         self.assertTrue(same_signal_when_neutralized(parent, child))
         self.assertFalse(same_signal_when_neutralized(parent, expr("rank(rank(close)+1.8*rank(open))")))
+        # Centering one term of the book is a per-day shift that neutralization removes.
+        for centered in ("normalize(-ts_corr(close,volume,22))+1.3*rank(open)",
+                         "-normalize(ts_corr(close,volume,22))+1.3*rank(open)",
+                         "zscore(normalize(-ts_corr(close,volume,22))+1.3*normalize(rank(open)))"):
+            self.assertTrue(same_signal_when_neutralized(
+                expr("-ts_corr(close,volume,22)+1.3*rank(open)"), expr(centered)), centered)
+        for different in ("rank(normalize(-ts_corr(close,volume,22))+1.3*rank(open))",
+                          "normalize(-ts_corr(close,volume,22))*rank(open)",
+                          "zscore(-ts_corr(close,volume,22))+1.3*rank(open)"):
+            self.assertFalse(same_signal_when_neutralized(
+                expr("-ts_corr(close,volume,22)+1.3*rank(open)"), expr(different)), different)
+
+    def test_per_day_shifts_inside_shift_invariant_operators_are_the_same_signal(self) -> None:
+        from generation.transformations import same_signal
+        def same(a, b):
+            return same_signal(parse_formula(a).expression, parse_formula(b).expression)
+        base = "group_zscore(-rank(assets/cap),sector)"
+        for variant in ("group_zscore(rank(-rank(assets/cap)),sector)",
+                        "group_zscore(rank(-(assets/cap)),sector)",
+                        "group_zscore(normalize(-rank(assets/cap)),sector)"):
+            self.assertTrue(same(base, variant), variant)
+        self.assertTrue(same("rank(ts_mean(normalize(-ts_corr(close,volume,22))+1.3*rank(open),5))",
+                             "rank(ts_mean(-ts_corr(close,volume,22)+1.3*rank(open),5))"))
+        self.assertTrue(same("zscore(normalize(close)+ts_rank(open,5))", "zscore(close+ts_rank(open,5))"))
+        # Not shift free: the root without neutralization, a product, a time-series rank,
+        # and the second argument of a group operator.
+        for first, second in (("normalize(close)+rank(open)", "close+rank(open)"),
+                              ("rank(normalize(close)*open)", "rank(close*open)"),
+                              ("rank(ts_rank(normalize(close)+open,5))", "rank(ts_rank(close+open,5))"),
+                              ("rank(-rank(close))+rank(open)", "-rank(close)+rank(open)")):
+            self.assertFalse(same(first, second), first)
+
+    def test_affine_layers_inside_zscore_are_the_same_signal_anywhere(self) -> None:
+        from generation.transformations import same_signal
+        def same(a, b):
+            return same_signal(parse_formula(a).expression, parse_formula(b).expression)
+        # As a weighted term, not only at the root.
+        self.assertTrue(same("zscore(normalize(close))+2*rank(open)", "zscore(close)+2*rank(open)"))
+        self.assertTrue(same("zscore(zscore(close))+2*rank(open)", "zscore(close)+2*rank(open)"))
+        self.assertTrue(same("normalize(zscore(close))+2*rank(open)", "zscore(close)+2*rank(open)"))
+        self.assertTrue(same("zscore(scale(close))+2*rank(open)", "zscore(close)+2*rank(open)"))
+        # A bare term without its standardization weighs differently.
+        self.assertFalse(same("zscore(close)+2*rank(open)", "close+2*rank(open)"))
+        self.assertFalse(same("scale(zscore(close))+2*rank(open)", "zscore(close)+2*rank(open)"))
 
     def test_root_normalize_and_zscore_are_the_same_signal(self) -> None:
         from generation.transformations import same_signal

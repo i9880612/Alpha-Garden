@@ -18,6 +18,7 @@ from generation.formula import (
     Literal,
     Prefix,
     formula_fingerprint,
+    render_formula,
 )
 from generation.logic import prepare_formula_logic
 from generation.unit_validation import find_coarse_unit_issues
@@ -62,7 +63,8 @@ def iter_window_mutation_leaves(
     if not parent_validation.is_valid or find_coarse_unit_issues(expression, catalog):
         raise ValueError("polishing_parent_invalid")
     parent_logic = prepare_formula_logic(expression)
-    if parent_logic.issue is not None or parent_logic.expression != expression:
+    # A leading negative weight normalizes to a different tree that writes the same.
+    if parent_logic.issue is not None or render_formula(parent_logic.expression) != render_formula(expression):
         return
 
     windows = catalog.window_values()
@@ -98,6 +100,9 @@ def iter_window_mutation_leaves(
             )
 
 
+_FILL_OPERATORS = frozenset({"ts_backfill", "group_backfill"})
+
+
 def _window_sites(
     expression: Expression,
     catalog: GenerationCatalog,
@@ -106,7 +111,9 @@ def _window_sites(
 ) -> Iterator[_WindowSite]:
     if isinstance(expression, Call):
         operator = catalog.operator(expression.operator)
-        if operator is not None:
+        # A fill lookback only matters on days with missing data: ts_backfill(x,5) and
+        # ts_backfill(x,22) backtested alike (correlation 0.996-1.000, five times on 10-23).
+        if operator is not None and expression.operator not in _FILL_OPERATORS:
             for parameter, value, argument_index in _bind_arguments(
                 expression,
                 operator,

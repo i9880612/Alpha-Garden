@@ -54,6 +54,11 @@ class SingleWindowMutationTests(unittest.TestCase):
                     OperatorParameter("k", "int"),
                 ),
                 self._operator(
+                    "ts_backfill",
+                    OperatorParameter("x", "expr"),
+                    OperatorParameter("lookback", "window"),
+                ),
+                self._operator(
                     "multiply",
                     OperatorParameter("x", "expr"),
                     OperatorParameter("y", "expr"),
@@ -163,6 +168,22 @@ class SingleWindowMutationTests(unittest.TestCase):
         leaves = tuple(iter_window_mutation_leaves(expression, self.catalog))
 
         self.assertEqual(leaves, ())
+
+    def test_fill_lookback_is_not_a_mutation_site(self) -> None:
+        # ts_backfill(x,5) and ts_backfill(x,22) backtested alike (r 0.996-1.000).
+        leaves = tuple(iter_window_mutation_leaves(
+            parse_formula("rank(ts_mean(ts_backfill(close,5),22))").expression, self.catalog))
+
+        self.assertEqual({leaf.change.location for leaf in leaves}, {"formula.arguments[0].arguments[1]"})
+        self.assertTrue(all("ts_backfill(close,5)" in render_formula(leaf.expression) for leaf in leaves))
+        self.assertEqual(tuple(iter_window_mutation_leaves(
+            parse_formula("rank(ts_backfill(close,5))").expression, self.catalog)), ())
+
+    def test_parent_with_leading_negative_weight_still_mutates(self) -> None:
+        leaves = tuple(iter_window_mutation_leaves(
+            parse_formula("-1.7*rank(ts_mean(close,5))+rank(close)").expression, self.catalog))
+
+        self.assertEqual({leaf.change.after for leaf in leaves}, {"22", "66", "120"})
 
     @staticmethod
     def _operator(

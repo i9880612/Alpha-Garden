@@ -51,6 +51,8 @@
 - 不超过 3 个 rank 项的加权和外面不套 `winsorize`：这样的和到不了 4 个标准差的裁剪线，裁剪不会改变任何值。
 - 父代已经是 3 项以内的有界项（rank、quantile、ts_rank、ts_corr 等）加权和时，不做分布整形：它本来就没有极端值，再套 zscore、rank 结果几乎不变。
 - 回测设置做了中性化时，只在最外层加上或去掉 `zscore`/`normalize`/`scale` 的变异视为空变异：平台本来就会减掉每组的平均值、按总资金重新缩放，仓位不变。
+- 每天给所有股票加同一个常数改变不了 `rank`、`quantile`、`zscore`、`normalize`、`group_rank`、`group_zscore`、`group_neutralize` 的结果（`ts_mean`、`ts_delta` 等线性时序算子和 `winsorize` 会把这个常数原样传下去）。所以在它们里面，`normalize(x)` 等于 `x`，`rank(-x)` 等于 `-rank(x)`；只差这些写法的子代视为和父代相同。中性化时公式最外层也算在内。
+- 单窗口变异不改 `ts_backfill`/`group_backfill` 的回填窗口：它只在缺数据的日子起作用，`lookback` 5 和 22 回测几乎一样（相关 0.996–1.000）。
 - 只有一个组的分组字段不参与分组变异：`market` 在任何区域都只有一组；单一国家的区域（如 USA）里 `country`、`currency` 也只有一组。
 - 平台给基本面数据集 fundamental6 的覆盖率一律是占位值 0.5（实际持仓覆盖 73%–100%），风险筛选不把它当作稀疏字段。
 - 字段画像标记为"不是信号"的字段（编码、全市场常数、`adjfactor` 等调整因子）不用于随机探索和变异。
