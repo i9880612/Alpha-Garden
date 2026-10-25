@@ -1293,6 +1293,27 @@ class BacktestSourceAllocationTests(unittest.TestCase):
             self.assertEqual((first.parent_task_id, first.candidate_family),
                              (f"branch-{combining}", COMBO_ENHANCEMENT))
 
+    def test_fine_tuning_serves_only_excellent_and_spectacular_parents(self) -> None:
+        from dataclasses import replace
+        from generation.combo_enhancement import COMBO_ENHANCEMENT
+        def families(grade, counts):
+            source = replace(self._source("root-q", "branch-q", sum(counts.values()), stage=QUALIFIED_EVOLUTION_STAGE,
+                                          families=QUALIFIED_EVOLUTION_FAMILIES, family_counts=counts,
+                                          self_correlation=None), grade=grade)
+            allocation = self._allocate(
+                requested_count=4, minimum_exploration_count=2, sources=(source,),
+                settings=(self._settings("branch-q", risk=None),),
+                targets=(self._branch_targets("branch-q", ()),),
+            )
+            return [item.candidate_family for item in allocation.signal_improvements]
+        for grade in ("INFERIOR", "AVERAGE", "GOOD"):
+            self.assertEqual(families(grade, {SINGLE_WINDOW_MUTATION: 5}), [], grade)
+            self.assertEqual(families(grade, {SINGLE_WINDOW_MUTATION: 3, COMBO_ENHANCEMENT: 2}),
+                             [COMBO_ENHANCEMENT, COMBO_ENHANCEMENT], grade)
+        for grade in ("EXCELLENT", "SPECTACULAR", None):
+            self.assertEqual(families(grade, {SINGLE_WINDOW_MUTATION: 5}),
+                             [SINGLE_WINDOW_MUTATION, SINGLE_WINDOW_MUTATION], grade)
+
     def test_a_qualified_parent_skips_structural_reframes_outside_sc_repair(self) -> None:
         from generation.transformations import GROUP_RELATIVE_REFRAME
         def families(counts):

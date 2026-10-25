@@ -76,6 +76,12 @@ QUALIFIED_QUALITY_FAMILIES = (
     *POLISHING_FAMILIES,
     *DECAY_LADDER_FAMILIES,
 )
+# Window changes and layer removal fine-tune a strong signal; they rarely move a
+# weaker one up a grade. Over 600 tasks on 10-24 they raised no grade in 114 tries on
+# qualified parents (combos: 16 of 29), but took one lineage from Fitness 2.71 to 2.80
+# inside SPECTACULAR. So they serve EXCELLENT and SPECTACULAR parents only.
+QUALIFIED_FINE_TUNING_FAMILIES = frozenset({INTERNAL_LAYER_REMOVAL, *POLISHING_FAMILIES})
+FINE_TUNING_MINIMUM_GRADES = frozenset({"EXCELLENT", "SPECTACULAR"})
 QUALIFIED_EVOLUTION_FAMILIES = (
     *QUALIFIED_QUALITY_FAMILIES,
     INTERNAL_OPERATOR_REPLACEMENT,
@@ -118,6 +124,8 @@ class SignalImprovementSource:
     prescribed_families: tuple[str, ...] = ()
     # A lineage merge is planned for this parent: its lineage is served first.
     has_lineage_merge: bool = False
+    # Platform grade of the parent's own result; fine-tuning needs EXCELLENT or above.
+    grade: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -741,9 +749,13 @@ def _candidate_families_for_target(
     target: OptimizationTarget | None,
     source: SignalImprovementSource,
 ) -> tuple[str, ...]:
+    # An unknown grade is not evidence of a weak parent and keeps every family.
+    fine_tuning_closed = (source.stage == QUALIFIED_EVOLUTION_STAGE and source.grade is not None
+                          and source.grade not in FINE_TUNING_MINIMUM_GRADES)
     source_families = tuple(item.family for item in source.family_capacities
-                            if item.family not in SELF_CORRELATION_REPAIR_FAMILIES
-                            or item.family in allowed_self_correlation_families(source.self_correlation))
+                            if (item.family not in SELF_CORRELATION_REPAIR_FAMILIES
+                                or item.family in allowed_self_correlation_families(source.self_correlation))
+                            and not (fine_tuning_closed and item.family in QUALIFIED_FINE_TUNING_FAMILIES))
     if target is not None and target.name == "SELF_CORRELATION":
         return tuple(family for family in source_families if family != COMPLEMENTARY_SIGNAL_REFRAME)
     if target is None or target.name != "LOW_SUB_UNIVERSE_SHARPE":

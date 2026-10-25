@@ -340,7 +340,8 @@ class AutomatedCyclePlanningTests(unittest.TestCase):
                     child.task.task_id, root_id, "structural", "formula", root.task.formula, formula))
                 child = record_submission_accepted(connection, child.task.task_id,
                     remote_id=f"simulation-sibling-{index}", observed_at="2026-08-30T00:03:10+08:00")
-                children.append(complete_candidate(connection, child, sharpe=1.6 + index / 10).task.task_id)
+                children.append(complete_candidate(connection, child, sharpe=1.6 + index / 10,
+                                                   grade="EXCELLENT").task.task_id)
         run_id = self._start_run(generation_count=20, backtest_count=4,
                                  max_cycles=1, max_backtests=4, optimization_only=True)
         plan = plan_automated_cycle(self.database_path, run_id=run_id,
@@ -449,7 +450,7 @@ class AutomatedCyclePlanningTests(unittest.TestCase):
             fitness=1.2, sharpe_status="PASS", fitness_status="PASS", time_offset=1)
         with open_database(self.database_path) as connection:
             self.assertEqual(list_signal_seeds(connection), ())
-            connection.execute("UPDATE backtest_results SET grade='AVERAGE' WHERE task_id=?", (combo_id,))
+            connection.execute("UPDATE backtest_results SET grade='EXCELLENT' WHERE task_id=?", (combo_id,))
             connection.execute("INSERT INTO backtest_yearly_stats(task_id,stage,year,sharpe) VALUES (?, 'IS', 2023, 1.5)", (combo_id,))
             save_submission_check(connection, SubmissionCheckRecord(combo_id, "2026-08-30T00:03:00+08:00",
                 canonical_submission_json({"is": {"checks": [{"name": name, "result": "PASS"}
@@ -470,7 +471,7 @@ class AutomatedCyclePlanningTests(unittest.TestCase):
         parent_id = self._signal_seed("rank(ts_rank(close,22)+ts_zscore(open,66))",
                                       sharpe_status="PASS", fitness_status="PASS")
         with open_database(self.database_path) as connection:
-            connection.execute("UPDATE backtest_results SET grade='GOOD', sharpe=1.5, fitness=1.2 WHERE task_id=?", (parent_id,))
+            connection.execute("UPDATE backtest_results SET grade='EXCELLENT', sharpe=1.5, fitness=1.2 WHERE task_id=?", (parent_id,))
             connection.execute("INSERT INTO backtest_yearly_stats(task_id,stage,year,sharpe) VALUES (?, 'IS', 2023, 1.5)", (parent_id,))
             save_submission_check(connection, SubmissionCheckRecord(parent_id, "2026-08-30T00:03:00+08:00",
                 canonical_submission_json({"is": {"checks": [{"name": name, "result": "PASS"}

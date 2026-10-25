@@ -75,7 +75,7 @@ def test_automatic_planning_and_resume_cannot_renew_the_lineage_allowance(resear
             reserve_quality_task(connection, parent=parent, child_task_id=child.task.task_id, root_task_id=root_id)
             record_submission_accepted(connection, child.task.task_id, remote_id=f"sim-{index}", observed_at=FINISHED)
             if index in (19, 39, 59, 78):
-                parent = complete_candidate(connection, child, sharpe=1.5 + (index + 1) / 1000)
+                parent = complete_candidate(connection, child, sharpe=1.5 + (index + 1) / 1000, grade="EXCELLENT")
             else:
                 fail_backtest_task(connection, child.task.task_id, failure_code="request_failed",
                                    failure_message="isolated sample", observed_at=FINISHED)

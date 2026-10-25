@@ -459,6 +459,8 @@ def plan_automated_cycle(
                             if branch.task_id in quality_allowances else None,
                         quality_remaining=quality_allowances[branch.task_id].available if branch.task_id in quality_allowances else None,
                         prescribed_families=pool.prescribed_families if pool is not None else (),
+                        grade=completed_by_task_id[branch.task_id].result.grade
+                            if completed_by_task_id[branch.task_id].result is not None else None,
                         has_lineage_merge=pool is not None and any(
                             candidate.leaf_id in merge_leaf_ids for candidate in pool.candidates),
                         family_capacities=tuple(
