@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from execution.console import ConsolePaths, ConsoleReader
+from execution.qualified_candidates import shared_submission_plans
 from execution.console_jobs import ConsoleJobs
 from execution.console_series import ConsoleSeries
 from execution.quality_diagnosis import QualityDiagnosis
@@ -120,7 +121,9 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     self.server.jobs.stop(_identity(payload["job_id"]))
                     return self._json(202, {"status": "stopping"})
                 return self._json(404, {"error": "not_found"})
-            data = self._get(parsed.path, parse_qs(parsed.query, keep_blank_values=True))
+            # One read plans submission opportunities once, however many views need them.
+            with shared_submission_plans():
+                data = self._get(parsed.path, parse_qs(parsed.query, keep_blank_values=True))
             return self._json(200, data)
         except Exception as exc:
             return self._json(*_error_response(exc))
@@ -194,8 +197,17 @@ class ConsoleHandler(BaseHTTPRequestHandler):
             search = _query(query, "search")
             if len(search) > 128:
                 raise ValueError("console_search_invalid")
-            return reader.formulas(category=_query(query, "category", "all"), search=search, grade=grade,
-                run_id=_query(query, "run_id"), page=page, page_size=page_size, execution=_query(query, "execution", "all"), source=_query(query, "source"))
+            arguments = dict(category=_query(query, "category", "all"), search=search, grade=grade,
+                run_id=_query(query, "run_id"), page=page, page_size=page_size,
+                execution=_query(query, "execution", "all"), source=_query(query, "source"))
+            if arguments["category"] == "all":
+                return reader.formulas(**arguments)
+            # Optimization, archive, candidate and submitted views plan submissions from
+            # every checked formula (seconds); keep the result until any fact changes.
+            return self.server.events.read_current(
+                f"{path}?category={arguments['category']}&{json.dumps(arguments, sort_keys=True)}", "database",
+                lambda: reader.formulas(**arguments), cache=True,
+                cache_group=f"{path}?category={arguments['category']}&")
         raise ValueError("console_endpoint_not_found")
 
     def _events(self, query):

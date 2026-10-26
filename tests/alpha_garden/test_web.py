@@ -169,6 +169,22 @@ class ConsoleHTTPTests(unittest.TestCase):
         self.assertEqual(self.request("/api/dashboard/activity")[1]["metrics"][0]["value"], 0)
         self.assertEqual(self.request("/api/dashboard/research")[1]["optimization_parents"], 0)
 
+    def test_planned_formula_views_are_reused_until_a_fact_changes(self):
+        original = self.reader.formulas
+        with patch.object(self.reader, "formulas", wraps=original) as formulas:
+            for _ in range(2):
+                self.assertEqual(self.request("/api/formulas?category=archive")[0], 200)
+                self.assertEqual(self.request("/api/formulas?category=all")[0], 200)
+            # The plain list is always read; the planned view only once.
+            self.assertEqual([call.kwargs["category"] for call in formulas.call_args_list],
+                             ["archive", "all", "all"])
+            self.assertEqual(self.request("/api/formulas?category=archive&page=2")[0], 200)
+            self.assertEqual(formulas.call_count, 4)
+            with open_database(self.reader.paths.database) as connection:
+                complete_candidate(connection, prepare_candidate(connection))
+            self.assertEqual(self.request("/api/formulas?category=archive&page=2")[0], 200)
+            self.assertEqual(formulas.call_count, 5)
+
     def test_host_origin_token_and_read_only_are_enforced(self):
         request = {"kind": "run", "mode": "normal", "cycles": 1}
         headers = {"Content-Type": "application/json", "Idempotency-Key": "test-request-identity"}

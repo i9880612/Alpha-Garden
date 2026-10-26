@@ -88,3 +88,48 @@ def test_recent_calendar_start_finds_the_first_interval_ending_in_the_window():
         expected = next((i for i, (_, end) in enumerate(intervals) if int(end[:4]) >= first_year), len(intervals))
         assert _recent_calendar_start(intervals, years) == expected
     assert _recent_calendar_start((), 4) == 0
+
+
+def test_shared_pnl_reads_decode_each_stored_curve_once_and_only_inside_the_read(tmp_path):
+    import sqlite3
+    from persistence.pnl import (PnlSeriesRecord, initialize_pnl_schema, list_pnl_series,
+                                 save_pnl_series, shared_pnl_reads)
+    connection = sqlite3.connect(tmp_path / "pnl.sqlite3")
+    initialize_pnl_schema(connection)
+    save_pnl_series(connection, PnlSeriesRecord("a", "x", "2026-10-25T00:00:00+00:00",
+                                                (("2026-01-01", 0.0), ("2026-01-02", 1.5))))
+    with shared_pnl_reads():
+        first, second = list_pnl_series(connection)[0].points, list_pnl_series(connection)[0].points
+        assert first is second and first == (("2026-01-01", 0.0), ("2026-01-02", 1.5))
+    assert list_pnl_series(connection)[0].points is not first
+
+
+def test_shared_calendar_pairs_match_the_reference_correlation():
+    import random
+    from types import SimpleNamespace
+    from learning.pnl import _correlation, _recent_calendar_start
+    random.seed(7)
+    from datetime import date, timedelta
+    days = [(date(2019, 1, 1) + timedelta(days=i)).isoformat() for i in range(1400)]
+    curves = {}
+    for name in ("a", "b", "c"):
+        level, points = 0.0, []
+        for day in days:
+            level += random.gauss(0, 1)
+            points.append((day, level))
+        curves[name] = tuple(points)
+    curves["flat"] = tuple((day, 5.0) for day in days)
+    series = [SimpleNamespace(account_scope="s", platform_alpha_id=k, points=v) for k, v in curves.items()]
+    correlations = PnlCorrelations(series)
+    intervals = tuple(zip(days, days[1:]))
+    for first, second in (("a", "b"), ("b", "c"), ("a", "flat")):
+        for years in (None, 4):
+            x = tuple(b[1] - a[1] for a, b in zip(curves[first], curves[first][1:]))
+            y = tuple(b[1] - a[1] for a, b in zip(curves[second], curves[second][1:]))
+            start = 0 if years is None else _recent_calendar_start(intervals, years)
+            expected = _correlation(x[start:], y[start:], 252)
+            got = correlations.correlation(("s", first), ("s", second), minimum_intervals=252, calendar_years=years)
+            assert (expected is None) == (got is None)
+            if expected is not None:
+                assert abs(expected - got) < 1e-12
+    assert correlations.correlation(("s", "a"), ("s", "b"), minimum_intervals=5000) is None

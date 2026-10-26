@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import dataclass
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import datetime
 
 from worldquant.pnl import parse_pnl
@@ -15,6 +17,9 @@ class PnlSeriesRecord:
     observed_at: str
     points: tuple[tuple[str, float], ...] | None
     retry_not_before: str | None = None
+    # Identifies the stored curve's content within this process (hash of its JSON), so
+    # derived results such as pair correlations can be reused; never persisted.
+    content_hash: int | None = field(default=None, compare=False)
 
 
 def initialize_pnl_schema(connection: sqlite3.Connection) -> None:
@@ -26,6 +31,38 @@ def initialize_pnl_schema(connection: sqlite3.Connection) -> None:
         retry_not_before TEXT,
         PRIMARY KEY (account_scope, platform_alpha_id)
     )""")
+
+
+# One console read can list the same curves several times (frontiers, evolution,
+# submission planning); decoding them is most of a read's cost. Within a shared read
+# each stored row is decoded once, keyed by everything that identifies its content.
+_shared_points: ContextVar[dict | None] = ContextVar("shared_pnl_points", default=None)
+
+
+@contextmanager
+def shared_pnl_reads():
+    """Decode each stored curve once within one read-only operation."""
+    if _shared_points.get() is not None:
+        yield
+        return
+    token = _shared_points.set({})
+    try:
+        yield
+    finally:
+        _shared_points.reset(token)
+
+
+def _decode_points(account_scope, platform_alpha_id, observed_at, points_json):
+    if points_json is None:
+        return None
+    shared = _shared_points.get()
+    key = (account_scope, platform_alpha_id, observed_at, len(points_json), hash(points_json))
+    if shared is not None and key in shared:
+        return shared[key]
+    points = tuple(map(tuple, json.loads(points_json)))
+    if shared is not None:
+        shared[key] = points
+    return points
 
 
 def list_pnl_series(
@@ -43,15 +80,8 @@ def list_pnl_series(
         parameters.append(account_scope)
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     return tuple(
-        PnlSeriesRecord(
-            row[0],
-            row[1],
-            row[2],
-            tuple((day, value) for day, value in json.loads(row[3]))
-            if row[3] is not None
-            else None,
-            row[4],
-        )
+        PnlSeriesRecord(row[0], row[1], row[2], _decode_points(row[0], row[1], row[2], row[3]), row[4],
+                        content_hash=hash(row[3]) if row[3] is not None else None)
         for row in connection.execute(
             "SELECT account_scope, platform_alpha_id, observed_at, points_json, retry_not_before FROM platform_pnl_series"
             + where, parameters,

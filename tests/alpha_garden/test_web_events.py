@@ -25,6 +25,30 @@ class ConsoleEventsTests(unittest.TestCase):
             c.execute("INSERT INTO event_input VALUES (1)")
         self.assertEqual(self.events.read_current(group + "a", "database", read, cache=True, cache_group=group), 4)
 
+    def test_recent_cached_views_are_refreshed_after_a_quiet_commit(self):
+        import time
+        import alpha_garden.web_events as web_events
+        calls = []
+        def read():
+            calls.append(1)
+            return len(calls)
+        with patch.object(web_events, "WARM_QUIET_SECONDS", 0.0):
+            self.assertEqual(self.events.read_current("/view", "database", read, cache=True), 1)
+            with open_database(self.reader.paths.database) as c:
+                c.execute("INSERT INTO event_input VALUES (1)")
+            deadline = time.monotonic() + 5
+            while len(calls) < 2 and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertEqual(len(calls), 2)  # Recomputed without a request.
+            self.assertEqual(self.events.read_current("/view", "database", read, cache=True), 2)
+            self.assertEqual(len(calls), 2)
+            # A view nobody opened recently is left to its next request.
+            with patch.object(web_events, "WARM_RECENT_SECONDS", -1.0):
+                with open_database(self.reader.paths.database) as c:
+                    c.execute("INSERT INTO event_input VALUES (2)")
+                time.sleep(2.5)
+                self.assertEqual(len(calls), 2)
+
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
         self.addCleanup(self.folder.cleanup)

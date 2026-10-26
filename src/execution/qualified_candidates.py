@@ -15,7 +15,7 @@ from persistence.backtests import (
 )
 from persistence.submission_checks import list_submission_checks
 from persistence.submission_queue import list_formal_submission_queue
-from persistence.pnl import list_pnl_series
+from persistence.pnl import list_pnl_series, shared_pnl_reads
 from persistence.qualified_archive import list_qualified_alpha_archive
 from persistence.submissions import (
     PlatformSubmittedAlphaRecord, list_formal_submission_formulas, list_platform_submitted_alphas,
@@ -128,12 +128,27 @@ _shared_plans: ContextVar[dict | None] = ContextVar("shared_submission_plans", d
 
 @contextmanager
 def shared_submission_plans():
-    """Reuse plans within one read-only listing; facts cannot change inside it."""
+    """Reuse plans and decoded curves within one read-only listing; facts cannot change inside it."""
+    if _shared_plans.get() is not None:
+        yield
+        return
     token = _shared_plans.set({})
     try:
-        yield
+        with shared_pnl_reads():
+            yield
     finally:
         _shared_plans.reset(token)
+
+
+def _shared_correlations(series) -> PnlCorrelations:
+    """Pair results depend only on the two stored curves, so plans of one read share them."""
+    plans = _shared_plans.get()
+    if plans is None:
+        return PnlCorrelations(series)
+    key = ("correlations", frozenset((r.account_scope, r.platform_alpha_id, r.observed_at) for r in series))
+    if key not in plans:
+        plans[key] = PnlCorrelations(series)
+    return plans[key]
 
 
 def load_submission_opportunity_ids(
@@ -181,7 +196,7 @@ def _plan_submission_opportunities(
     series = list_pnl_series(connection, platform_alpha_ids=frozenset(
         [s.task.platform_alpha_id for s in checked] + [r.platform_alpha_id for r in references]),
         account_scope=account_scope)
-    correlations = PnlCorrelations(series)
+    correlations = _shared_correlations(series)
     mutations = list_backtest_mutations(connection)
     decisions = {r.task_id: r for r in assess_qualified_evolution(
         checked, mutations, list_started_backtest_task_ids(connection), series, correlations=correlations,

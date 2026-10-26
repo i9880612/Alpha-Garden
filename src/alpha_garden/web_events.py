@@ -8,6 +8,12 @@ from concurrent.futures import Future
 from datetime import date
 
 
+# Cached views opened recently are recomputed in the background once the database has
+# been quiet for a moment, so the next click finds them ready instead of waiting seconds.
+WARM_QUIET_SECONDS = 2.0
+WARM_RECENT_SECONDS = 600.0
+
+
 class ConsoleEvents:
     def __init__(self, paths, jobs):
         self.paths, self.jobs = paths, jobs
@@ -20,6 +26,9 @@ class ConsoleEvents:
         self._connection = None
         self._identity = None
         self._previous = None
+        self._recent = {}
+        self._changed_at = time.monotonic()
+        self._warming = None
         self._thread = threading.Thread(target=self._watch, name="console-events", daemon=True)
         self._thread.start()
 
@@ -33,11 +42,15 @@ class ConsoleEvents:
                 return None
             return dict(self._versions)
 
-    def read_current(self, path, topic, read, *, cache=False, cache_group=None):
+    def read_current(self, path, topic, read, *, cache=False, cache_group=None, _warming=False):
         """Share a current read; optionally retain display data until facts change."""
         with self._condition:
             if self._stop.is_set():
                 raise RuntimeError("console_events_closed")
+            if cache and not _warming:
+                if cache_group:
+                    self._recent = {p: v for p, v in self._recent.items() if v[2] != cache_group}
+                self._recent[path] = (topic, read, cache_group, time.monotonic())
             # Check synchronously, so a cache hit cannot miss a commit between
             # the observer's one-second notifications.
             self._observe()
@@ -97,7 +110,38 @@ class ConsoleEvents:
         while not self._stop.is_set():
             with self._condition:
                 self._observe()
+                self._maybe_warm()
             self._stop.wait(1)
+
+    def _maybe_warm(self):
+        """Called under the condition lock: refresh stale recent views after a quiet spell."""
+        now = time.monotonic()
+        if self._stop.is_set() or self._warming is not None or now - self._changed_at < WARM_QUIET_SECONDS:
+            return
+        stale = [(path, entry) for path, entry in self._recent.items()
+                 if now - entry[3] <= WARM_RECENT_SECONDS
+                 and (path not in self._cached
+                      or self._cached[path][0] != (path, entry[0], self._versions[entry[0]]))]
+        self._recent = {path: entry for path, entry in self._recent.items() if now - entry[3] <= WARM_RECENT_SECONDS}
+        if not stale:
+            return
+        stale.sort(key=lambda item: -item[1][3])
+
+        def warm():
+            try:
+                for path, (topic, read, cache_group, _) in stale:
+                    if self._stop.is_set():
+                        return
+                    try:
+                        self.read_current(path, topic, read, cache=True, cache_group=cache_group, _warming=True)
+                    except Exception:
+                        pass  # A failed warm-up leaves the view to its next request.
+            finally:
+                with self._condition:
+                    self._warming = None
+
+        self._warming = threading.Thread(target=warm, name="console-warm", daemon=True)
+        self._warming.start()
 
     def _observe(self):
         """Called under the condition lock by the observer and HTTP readers."""
@@ -133,6 +177,7 @@ class ConsoleEvents:
             if current[2] != previous[2]:
                 changed.add("jobs")
         if changed:
+            self._changed_at = time.monotonic()
             self._cached = {path: value for path, value in self._cached.items()
                             if value[0][1] not in changed}
             for topic in changed:
