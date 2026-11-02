@@ -121,7 +121,8 @@ A lower local correlation is not a successful repair; only platform checks decid
 **Submission order (quality first)**:
 - Sorted by grade → Fitness → Sharpe, best first; how many other candidates a formula blocks only matters on ties.
 - A weaker formula (including one still being optimized) never blocks a stronger one from going first.
-- **Only the peak of each lineage is submitted**: of highly correlated 1.50 → 1.60 → 1.70, only 1.70 is submitted, while weaker levels wait in the archive, so weak submissions don't drag down the score or use up SC room.
+- **Only the peak of each lineage is submitted**: of highly correlated 1.50 → 1.60 → 1.70, only 1.70 is submitted, while weaker levels wait in the archive, so weak submissions don't drag down the score or use up SC room. The peak uses the submission order: grade → Fitness → Sharpe.
+- Only a lineage's contender (its best formula not ruled out by submitted alphas) is protected from being blocked; siblings and lower rungs of other lineages are never submitted, so they no longer hold candidates back.
 - The order is recomputed after every submission.
 
 **"All grades, best first"** (the default on the submissions page):

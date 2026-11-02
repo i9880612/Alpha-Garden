@@ -1303,7 +1303,7 @@ class AutomatedRunDriverTests(unittest.TestCase):
             self._accepted("low"),
             metrics_by_formula={
                 "rank(close)": (1.3, 1.2),
-                "rank(open)": (2.0, 1.1),
+                "rank(open)": (2.0, 1.3),
             },
         )
         self._advance(client, minute=1)
@@ -1368,7 +1368,7 @@ class AutomatedRunDriverTests(unittest.TestCase):
             self._accepted("two"),
             self._accepted("three"),
             metrics_by_formula={
-                "rank(close)": (2.0, 1.1),
+                "rank(close)": (2.0, 1.4),
                 "rank(open)": (1.2, 1.2),
                 "rank(volume)": (1.6, 1.3),
             },
@@ -1554,7 +1554,7 @@ class AutomatedRunDriverTests(unittest.TestCase):
             request_started=request_started,
             release_response=release_response,
             metrics_by_formula={
-                "rank(close)": (1.6, 1.1),
+                "rank(close)": (1.6, 1.3),
                 "rank(open)": (1.3, 1.2),
             },
         )

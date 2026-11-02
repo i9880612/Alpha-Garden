@@ -59,20 +59,52 @@ def select_submission_opportunities(
         grade = grades.index(result.grade) if result.grade in grades else -1
         return (grade, result.fitness, result.sharpe)
 
+    def same_lineage(first, second):
+        if lineage_roots is None:
+            return False
+        a, b = first.task.task_id, second.task.task_id
+        return lineage_roots.get(a, a) == lineage_roots.get(b, b)
+
+    def reference_state(snapshot):
+        task_id = snapshot.task.task_id
+        if task_id not in protected_states:
+            protected_states[task_id] = assess_seed_correlation(
+                snapshot, references, series, correlations=correlations).state
+        return protected_states[task_id]
+
+    # A lineage only ever submits its best formula that the submitted alphas do not
+    # rule out (or already has). Every other member will never be banked, so nothing
+    # needs to make way for it.
+    contenders = None
+    if lineage_roots is not None:
+        submitted_ids = {snapshot.task.task_id for snapshot in submitted}
+        best: dict[str, BacktestSnapshot] = {}
+        members = {snapshot.task.task_id: snapshot for snapshot in (*candidates, *protected, *submitted)}
+        for task_id, snapshot in sorted(members.items(), key=lambda item: quality(item[1]), reverse=True):
+            if snapshot.result is None or snapshot.result.grade not in grades:
+                continue
+            root = lineage_roots.get(task_id, task_id)
+            if root in best:
+                continue
+            if task_id in submitted_ids or reference_state(snapshot) != "failed":
+                best[root] = snapshot
+        contenders = {snapshot.task.task_id for snapshot in best.values()}
+
     def preserves(candidate, other):
         # A weaker formula never holds back a stronger one; checked before the
         # correlation, which is the expensive part (10-24: 13 s for one page).
         if other.task.task_id == candidate.task.task_id or quality(other) < quality(candidate):
             return True
+        # Only a lineage's contender can still be banked; a sibling or a lower rung of
+        # another lineage never is. On 11-02 protecting such formulas hid seven
+        # lineages whose peaks "blocked" formulas the peak rule never submits.
+        if same_lineage(candidate, other) or (contenders is not None and other.task.task_id not in contenders):
+            return True
         if after(other, candidate) == "passed":
             return True
         # Only inspect the other's submitted-reference eligibility when this
         # candidate would block it. Unknown evidence remains protected.
-        task_id = other.task.task_id
-        if task_id not in protected_states:
-            protected_states[task_id] = assess_seed_correlation(
-                other, references, series, correlations=correlations).state
-        return protected_states[task_id] == "failed"
+        return reference_state(other) == "failed"
 
     eligible = [s for s in candidates if all(preserves(s, other) for other in protected)]
     eligible = [s for s in eligible if assess_seed_correlation(
@@ -94,8 +126,9 @@ def select_submission_opportunities(
             if snapshot.result is None or snapshot.result.grade not in grades:
                 continue  # Unknown quality never suppresses a qualified candidate.
             root = lineage_roots.get(task_id, task_id)
-            peak_key = (grades.index(snapshot.result.grade), snapshot.result.sharpe,
-                        snapshot.result.fitness)
+            # The same order as submission: grade, then Fitness, then Sharpe.
+            peak_key = (grades.index(snapshot.result.grade), snapshot.result.fitness,
+                        snapshot.result.sharpe)
             # Earlier finish wins ties, matching the standing order preference.
             tiebreak = (snapshot.task.finished_at or "", task_id)
             incumbent = peaks.get(root)

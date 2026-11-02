@@ -112,3 +112,39 @@ def test_weaker_rung_waits_while_lineage_peak_is_still_optimizing():
     # b is qualified but still being optimized (protected): a stays in the
     # archive instead of being banked first through the ten-percent rule.
     assert select_submission_opportunities((a,), (b,), (), data, lineage_roots=roots) == ()
+
+
+def test_lineage_peak_is_the_highest_fitness_like_the_submission_order():
+    steady, sharp = formula("steady", 2.48, grade="EXCELLENT"), formula("sharp", 2.73, grade="EXCELLENT")
+    steady.result.fitness, sharp.result.fitness = 2.44, 2.20
+    roots = {"steady": "seed", "sharp": "seed"}
+    assert select_submission_opportunities((steady, sharp), (), (), curves("steady", "sharp"),
+                                          lineage_roots=roots) == ("steady",)
+
+
+def test_a_sibling_still_being_optimized_never_hides_its_lineage():
+    # The peak is a candidate that is still being optimized (also protected); a
+    # sibling must not be held back by it, nor hold it back: one of them is offered.
+    steady, sharp = formula("steady", 2.48, grade="EXCELLENT"), formula("sharp", 2.73, grade="EXCELLENT")
+    steady.result.fitness, sharp.result.fitness = 2.44, 2.20
+    roots = {"steady": "seed", "sharp": "seed"}
+    data = curves("steady", "sharp")
+    assert select_submission_opportunities((steady, sharp), (steady, sharp), (), data,
+                                          lineage_roots=roots) == ("steady",)
+    # Across lineages a stronger protected formula still holds a correlated candidate back.
+    assert select_submission_opportunities((sharp,), (steady,), (), data,
+                                          lineage_roots={"steady": "one", "sharp": "two"}) == ()
+
+
+def test_only_a_lineage_contender_is_protected_across_lineages():
+    # "rung" is a lower rung of lineage one (its peak "top" is independent of the
+    # candidate): it is never submitted, so the candidate need not make way for it.
+    rung, candidate = formula("rung", 2.31, grade="EXCELLENT"), formula("cand", 2.18, grade="EXCELLENT")
+    top = formula("top", 2.48, grade="EXCELLENT")
+    rung.result.fitness, candidate.result.fitness, top.result.fitness = 2.23, 2.13, 2.44
+    data = (*curves("rung", "cand"), series("top", [math.cos(i) for i in range(300)]))
+    roots = {"rung": "one", "top": "one", "cand": "two"}
+    assert set(select_submission_opportunities((candidate,), (rung, top), (), data, lineage_roots=roots)) == {"cand"}
+    # When the correlated formula is its lineage's best, it is still protected.
+    assert select_submission_opportunities((candidate,), (rung,), (), data,
+                                          lineage_roots={"rung": "one", "cand": "two"}) == ()
