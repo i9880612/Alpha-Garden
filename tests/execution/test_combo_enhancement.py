@@ -11,15 +11,28 @@ SRC_ROOT = Path(__file__).resolve().parents[2] / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
+from execution.backtests import prepare_backtest_task, record_submission_accepted
 from execution.combo_enhancement import MAX_LINEAGES_PER_COMPANION, load_combo_enhancement_leaves
+from generation.catalog import (
+    CatalogContext,
+    FieldDefinition,
+    GenerationCatalog,
+    OperatorDefinition,
+    OperatorParameter,
+    WindowDefinition,
+)
 from generation.combo_enhancement import COMBO_ENHANCEMENT, companion_marker
 from generation.parser import parse_formula
-from persistence.backtests import BacktestMutationRecord, create_backtest_mutation, list_backtest_mutations
+from persistence.backtests import (
+    BacktestMutationRecord,
+    create_backtest_mutation,
+    list_backtest_mutations,
+)
 from persistence.database import open_database
 from persistence.formula_ideas import FormulaIdeaRecord, record_formula_idea
 from persistence.pnl import save_pnl_series
 from persistence.schema import initialize_database_schema
-from tests.execution.test_qualified_archive import complete_candidate, prepare_candidate
+from tests.execution.test_qualified_archive import CREATED, STARTED, complete_candidate, prepare_candidate
 from tests.learning.test_seed_correlation import series
 
 
@@ -216,6 +229,89 @@ class ComboEnhancementCompanionTests(unittest.TestCase):
                            .list_completed_backtests(connection) if s.task.task_id == sibling.task.task_id)
             self.assertEqual(self._merge_calls(connection, sibling), [])
             self.assertEqual(len(self._merge_calls(connection, peak)), 1)
+
+    def _complete_formula(self, connection, formula, *, sharpe=1.5, grade="GOOD", qualified=True,
+                          idea_family=None):
+        count = connection.execute("SELECT COUNT(*) FROM backtest_tasks").fetchone()[0] + 1
+        snap = prepare_backtest_task(
+            connection, account_scope="group-account", formula=formula,
+            settings={"delay": 1}, created_at=CREATED,
+        )
+        snap = record_submission_accepted(
+            connection, snap.task.task_id, remote_id=f"simulation-custom-{count}", observed_at=STARTED,
+        )
+        completed = complete_candidate(connection, snap, sharpe=sharpe, grade=grade, qualified=qualified)
+        if idea_family is not None:
+            record_formula_idea(connection, FormulaIdeaRecord(
+                completed.task.task_id, f"idea_{count}", idea_family, ("x",), "test"))
+        return completed
+
+    def _diverse_catalog(self):
+        x, d = OperatorParameter("x", "expr"), OperatorParameter("d", "window")
+        operators = (
+            OperatorDefinition("rank", "t", ("REGULAR",), (x,), ("cross_sectional_normalization",), "signal"),
+            OperatorDefinition("zscore", "t", ("REGULAR",), (x,), ("cross_sectional_normalization",), "signal"),
+            OperatorDefinition("ts_mean", "t", ("REGULAR",), (x, d), ("time_series_smoothing",), "signal"),
+            OperatorDefinition("ts_delta", "t", ("REGULAR",), (x, d), ("time_series_change",), "signal"),
+        )
+        fields = (
+            FieldDefinition("close", "pv1", "Price Volume", None, "MATRIX", 1.0),
+            FieldDefinition("open", "pv1", "Price Volume", None, "MATRIX", 1.0),
+            FieldDefinition("volume", "pv1", "Price Volume", None, "MATRIX", 1.0),
+            FieldDefinition("vwap", "pv1", "Price Volume", None, "MATRIX", 1.0),
+            FieldDefinition("sales", "fnd6", "Fundamental", None, "MATRIX", 0.5),
+            FieldDefinition("assets", "fnd6", "Fundamental", None, "MATRIX", 0.5),
+        )
+        return GenerationCatalog(CatalogContext("EQUITY", "USA", "TOP3000", 1), fields, operators,
+                                 (WindowDefinition(5, "week"),))
+
+    def test_four_term_parent_gets_no_ordinary_combo_while_three_term_parent_does(self):
+        with open_database(self.database_path) as connection:
+            parent4 = self._complete_formula(
+                connection, "rank(close)+1.1*rank(open)+1.2*rank(volume)+1.3*rank(vwap)", grade="AVERAGE")
+            parent3 = self._complete_formula(
+                connection, "rank(close)+1.1*rank(open)+1.2*rank(volume)", grade="AVERAGE")
+            companion = self._companion(connection)
+            offered = self._offered(connection, (parent4, parent3))
+        self.assertNotIn(parent4.task.platform_alpha_id, offered)
+        self.assertEqual(offered[parent3.task.platform_alpha_id], [companion.task.platform_alpha_id])
+
+    def test_catalog_diversity_filters_ordinary_companions_and_lineage_merges(self):
+        catalog = self._diverse_catalog()
+        with open_database(self.database_path) as connection:
+            parent = self._complete_formula(connection, "rank(close)", sharpe=1.9, grade="GOOD")
+            same_field_comp = self._complete_formula(
+                connection, "ts_delta(close,5)", sharpe=1.2, qualified=False, idea_family="price_action")
+            same_cat_comp = self._complete_formula(
+                connection, "rank(open)", sharpe=1.1, qualified=False, idea_family="price_action")
+            diff_cat_comp = self._complete_formula(
+                connection, "rank(sales)", sharpe=1.0, qualified=False, idea_family="valuation")
+
+            same_cat_merge = self._complete_formula(connection, "rank(vwap)", sharpe=1.6, grade="GOOD")
+            reuse_field_merge = self._complete_formula(connection, "ts_mean(close,5)", sharpe=1.5, grade="GOOD")
+            diff_cat_merge = self._complete_formula(connection, "rank(assets)", sharpe=1.4, grade="GOOD")
+
+            ordinary_seen = {}
+            merge_seen = []
+
+            def capture(expression, parent_signal, companions, cat, **kwargs):
+                if kwargs.get("limit") == 1:
+                    merge_seen.extend(c.alpha_id for c in companions)
+                else:
+                    ordinary_seen[parent_signal.alpha_id] = [c.alpha_id for c in companions]
+                return iter(())
+
+            with patch("execution.combo_enhancement.iter_combo_enhancement_leaves", side_effect=capture):
+                load_combo_enhancement_leaves(
+                    connection, catalog, account_scope="group-account",
+                    parents=(parent,), mutations=list_backtest_mutations(connection))
+
+        self.assertEqual(ordinary_seen[parent.task.platform_alpha_id], [diff_cat_comp.task.platform_alpha_id])
+        for blocked in (same_field_comp, same_cat_comp):
+            self.assertNotIn(blocked.task.platform_alpha_id, ordinary_seen[parent.task.platform_alpha_id])
+        self.assertEqual(merge_seen, [diff_cat_merge.task.platform_alpha_id])
+        for blocked in (same_cat_merge, reuse_field_merge):
+            self.assertNotIn(blocked.task.platform_alpha_id, merge_seen)
 
 
 def test_additive_terms_look_through_reshapers_and_weights():

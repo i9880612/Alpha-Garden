@@ -3,24 +3,24 @@
 Companions are single-template signals (the raw material combos are made of) with
 a daily PnL curve. Near-copies of one idea count once, and each companion joins at
 most MAX_LINEAGES_PER_COMPANION parents over all history, so a handful of strong
-companions cannot end up inside every lineage.
+companions cannot end up inside every lineage. Both ordinary combo enhancement and
+lineage merges also enforce MAX_COMBO_TERMS (4 additive signal terms total) and
+signal-source diversity (at least one new signal field, and crossing categories for
+1-term + 1-term pairs).
 
 That cap alone does not stop two lineages from meeting in the middle: a price signal
 plus a fundamental companion and that fundamental signal plus a price companion are
 the same alpha (the first real run made two pairs at correlation 1.0). A child's PnL
-is close to parent + weight * companion (expected and real Fitness agreed within
-about 0.1), so before any backtest the predicted curve is compared with every checked
-alpha of other lineages, every submitted alpha and the children already chosen this
-cycle; at the platform's self-correlation line or above, the pair is skipped and the
-next best one takes its place.
+is close to parent + weight * companion, so before any backtest the predicted curve is
+compared with every checked alpha of other lineages, every submitted alpha and the
+children already chosen this cycle; at the platform's self-correlation line or above,
+the pair is skipped and the next best one takes its place.
 
 Lineage merge: a GOOD-or-better parent may also take a GOOD-or-better alpha of another
 lineage as its companion when the pair is expected to reach EXCELLENT (Fitness 2.0).
-Local edits rarely lift an already tuned GOOD alpha (2026-10-22: none of them did),
-while 67 pairs of independent qualified alphas were expected at 2.0 or above. The
-stronger side is the parent, each alpha joins one merge per cycle, and the veto skips
-only submitted alphas and this cycle's children: a merge aims above the stored alphas it
-resembles, which are variants of its own sources' ideas.
+The stronger side is the parent, each alpha joins one merge per cycle, and the veto
+skips only submitted alphas and this cycle's children: a merge aims above the stored
+alphas it resembles, which are variants of its own sources' ideas.
 """
 from __future__ import annotations
 
@@ -34,11 +34,14 @@ from dataclasses import dataclass, replace
 from generation.catalog import GenerationCatalog
 from generation.combo_enhancement import (
     COMBO_ENHANCEMENT,
+    MAX_COMBO_TERMS,
     BacktestMetrics,
     MIN_COMPANION_ABS_SHARPE,
     ComboEnhancementLeaf,
     EnhancementSignal,
+    additive_terms,
     companion_markers,
+    has_signal_diversity,
     iter_combo_enhancement_leaves,
 )
 from generation.ideas import COMBO_TEMPLATE_ID
@@ -53,11 +56,11 @@ MAX_COMPANIONS = 60
 MERGE_GRADES = frozenset({"GOOD", "EXCELLENT", "SPECTACULAR"})
 MERGE_MIN_FITNESS = 2.0
 MAX_MERGES_PER_CYCLE = 10
-# Merges whose two sides already hold this many additive signal terms between them are
-# not planned: parent + partner curves stop predicting the child once both are mixes
-# themselves (10-23: 3 + 3 terms, expected 2.6, got 1.98 below its parent), and each
-# further layer adds fit to the past more than a new idea.
-MAX_MERGE_TERMS = 4
+# Both ordinary combo enhancement and lineage merges keep total additive signal terms
+# within this bound: once mixes stack past four terms, linear return estimates break
+# down (10-23: 3 + 3 terms, expected 2.6, got 1.98 below its parent), and each further
+# layer fits the past more than adding a distinct idea.
+MAX_MERGE_TERMS = MAX_COMBO_TERMS
 MAX_LINEAGES_PER_COMPANION = 3
 # The platform's self-correlation line: above it two alphas block each other at submission.
 MAX_CROSS_LINEAGE_CORRELATION = 0.7
@@ -135,11 +138,16 @@ def load_combo_enhancement_leaves(
             expression = parse_formula(parent.task.formula).expression
         except FormulaSyntaxError:
             continue
+        parent_terms = additive_terms(expression)
+        if parent_terms >= MAX_COMBO_TERMS:
+            continue
         available = tuple(
             companion for companion in companions
             # A pair this parent already tried would only repeat its saved result.
             if parent.task.task_id not in used[companion.alpha_id]
             and len(used[companion.alpha_id]) + offered[companion.alpha_id] < MAX_LINEAGES_PER_COMPANION
+            and parent_terms + additive_terms(companion.expression) <= MAX_COMBO_TERMS
+            and (catalog is None or has_signal_diversity(expression, companion.expression, catalog))
         )
         result = parent.result
         found = tuple(iter_combo_enhancement_leaves(
@@ -161,7 +169,8 @@ def load_combo_enhancement_leaves(
                 if source_root != root and alpha_id not in merged_alphas
                 and alpha_id != parent.task.platform_alpha_id
                 and parent.task.task_id not in used[alpha_id]
-                and additive_terms(expression) + additive_terms(source.expression) <= MAX_MERGE_TERMS
+                and parent_terms + additive_terms(source.expression) <= MAX_MERGE_TERMS
+                and (catalog is None or has_signal_diversity(expression, source.expression, catalog))
                 # The stronger side is the parent, so a pair is planned once.
                 and _stronger(parent_signal.metrics, alpha_id, source.metrics,
                               parent.task.platform_alpha_id))
@@ -283,27 +292,6 @@ def _reference_curves(connection: sqlite3.Connection, account_scope: str, lineag
     for alpha_id, daily in _daily_series(connection, account_scope, frozenset(checked)).items():
         curves.add(daily, checked[alpha_id], submitted=alpha_id in submitted)  # stored alphas
     return curves
-
-
-_TERM_WRAPPERS = frozenset({"zscore", "normalize", "scale", "rank", "quantile", "winsorize"})
-
-
-def additive_terms(expression) -> int:
-    """Signal terms summed in a formula, looking through reshapers and constant weights."""
-    from generation.formula import Binary, Call, Literal, Prefix
-    if isinstance(expression, Binary) and expression.operator in {"+", "-"}:
-        return additive_terms(expression.left) + additive_terms(expression.right)
-    if isinstance(expression, Binary) and expression.operator == "*":
-        if isinstance(expression.left, Literal):
-            return additive_terms(expression.right)
-        if isinstance(expression.right, Literal):
-            return additive_terms(expression.left)
-    if isinstance(expression, Prefix) and expression.operator == "-":
-        return additive_terms(expression.operand)
-    if (isinstance(expression, Call) and expression.operator in _TERM_WRAPPERS
-            and len(expression.arguments) == 1 and expression.arguments[0].name is None):
-        return additive_terms(expression.arguments[0].value)
-    return 1
 
 
 def _merge_sources(connection: sqlite3.Connection, account_scope: str, lineage

@@ -3,8 +3,17 @@
 Small edits move a qualified parent's Fitness by about 0.1 either way, while every GOOD
 alpha so far came from adding two signals whose daily PnL moves independently: their
 noise partly cancels while their edge adds up. Here the companion is a single-template
-signal that has already been backtested, and the weights are the ones that maximise the
-combined Sharpe given both daily PnL curves.
+signal (or another lineage's qualified alpha during lineage merge) that has already been
+backtested.
+
+To keep combinations aimed at diversification rather than in-sample overfitting:
+- total additive signal terms stay bounded (MAX_COMBO_TERMS = 4);
+- companions must contribute at least one new signal field, and 1-term + 1-term mixes
+  must cross catalog categories;
+- both halves of the overlapping daily-PnL window must keep the companion's return
+  direction and stay at or below MAX_SUBPERIOD_CORRELATION;
+- Sharpe-optimal volatility weights are shrunk halfway toward equal-volatility (1:1)
+  and capped at MAX_WEIGHT, with expected gains computed from the shrunk weights.
 
 Each side is wrapped in zscore. Alone, an alpha's PnL does not depend on its scale (the
 platform neutralizes and rescales the book), so zscore(parent) trades exactly like the
@@ -18,7 +27,16 @@ from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
 
 from generation.catalog import GenerationCatalog
-from generation.formula import Call, Expression, formula_fingerprint, render_formula
+from generation.formula import (
+    Binary,
+    Call,
+    Expression,
+    Literal,
+    Prefix,
+    analyze_formula,
+    formula_fingerprint,
+    render_formula,
+)
 from generation.logic import prepare_formula_logic
 from generation.parser import FormulaSyntaxError, parse_formula
 from generation.structure_limits import fits_formula_structure_limits
@@ -30,13 +48,19 @@ COMBO_ENHANCEMENT = "combo_enhancement"
 COMBO_ENHANCEMENT_FAMILIES = (COMBO_ENHANCEMENT,)
 # The same independence bar as two-signal combos.
 MAX_COMPANION_CORRELATION = 0.5
+MAX_SUBPERIOD_CORRELATION = 0.65
 MIN_COMPANION_ABS_SHARPE = 0.7
 # Below this the expected gain is within the noise of one backtest.
 MIN_EXPECTED_GAIN = 1.05
 MAX_LEAVES_PER_PARENT = 3
+MAX_COMBO_TERMS = 4
 MIN_OVERLAP_DAYS = 250
 MIN_WEIGHT = 0.1
-MAX_WEIGHT = 4.0
+MAX_WEIGHT = 2.5
+WEIGHT_SHRINKAGE = 0.5
+
+_TERM_WRAPPERS = frozenset({"zscore", "normalize", "scale", "rank", "quantile", "winsorize"})
+_SIGNAL_FIELD_TYPES = frozenset({"MATRIX", "VECTOR"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +110,59 @@ class ComboEnhancementLeaf:
 RANK_ZSCORE_SCALE = math.sqrt(12.0)
 
 
+def additive_terms(expression: Expression) -> int:
+    """Signal terms summed in a formula, looking through reshapers and constant weights."""
+    if isinstance(expression, Binary) and expression.operator in {"+", "-"}:
+        return additive_terms(expression.left) + additive_terms(expression.right)
+    if isinstance(expression, Binary) and expression.operator == "*":
+        if isinstance(expression.left, Literal):
+            return additive_terms(expression.right)
+        if isinstance(expression.right, Literal):
+            return additive_terms(expression.left)
+    if isinstance(expression, Prefix) and expression.operator == "-":
+        return additive_terms(expression.operand)
+    if (isinstance(expression, Call) and expression.operator in _TERM_WRAPPERS
+            and len(expression.arguments) == 1 and expression.arguments[0].name is None):
+        return additive_terms(expression.arguments[0].value)
+    return 1
+
+
+def signal_fields(expression: Expression, catalog: GenerationCatalog) -> frozenset[str]:
+    """Signal field IDs (MATRIX/VECTOR) referenced by ``expression``."""
+    return frozenset(
+        name for name in analyze_formula(expression).referenced_names
+        if (field := catalog.field(name)) is not None and field.field_type in _SIGNAL_FIELD_TYPES
+    )
+
+
+def signal_categories(expression: Expression, catalog: GenerationCatalog) -> frozenset[str]:
+    """Non-empty catalog categories for signal fields referenced by ``expression``."""
+    categories = set()
+    for name in signal_fields(expression, catalog):
+        field = catalog.field(name)
+        if field is not None and field.category:
+            categories.add(field.category)
+    return frozenset(categories)
+
+
+def has_signal_diversity(
+    parent: Expression,
+    companion: Expression,
+    catalog: GenerationCatalog,
+) -> bool:
+    """True when ``companion`` brings a new signal field (and new category for 1+1 mixes)."""
+    parent_fields = signal_fields(parent, catalog)
+    companion_fields = signal_fields(companion, catalog)
+    if companion_fields and companion_fields <= parent_fields:
+        return False
+    if additive_terms(parent) == 1 and additive_terms(companion) == 1:
+        parent_categories = signal_categories(parent, catalog)
+        companion_categories = signal_categories(companion, catalog)
+        if parent_categories and companion_categories and companion_categories <= parent_categories:
+            return False
+    return True
+
+
 def _term(expression: Expression) -> tuple[str, float]:
     """A side of the sum on the common zscore scale: (text, weight that puts it there)."""
     text = render_formula(expression)
@@ -107,13 +184,34 @@ def companion_marker(expression: Expression) -> str:
     return companion_markers(expression)[0]
 
 
+def _subperiods_consistent(x: list[float], y: list[float], sign: int) -> bool:
+    """Require consistent companion edge direction and bounded correlation in both halves."""
+    mid = len(x) // 2
+    for x_half, y_half in ((x[:mid], y[:mid]), (x[mid:], y[mid:])):
+        if not x_half:
+            return False
+        n = len(x_half)
+        mx = sum(x_half) / n
+        my = sum(y_half) / n
+        sd_x = math.sqrt(sum((v - mx) ** 2 for v in x_half) / n)
+        sd_y = math.sqrt(sum((v - my) ** 2 for v in y_half) / n)
+        if sd_x == 0 or sd_y == 0 or sign * my <= 0:
+            return False
+        rho_half = sign * sum((a - mx) * (b - my) for a, b in zip(x_half, y_half)) / (n * sd_x * sd_y)
+        if rho_half > MAX_SUBPERIOD_CORRELATION:
+            return False
+    return True
+
+
 def plan_enhancement(parent: EnhancementSignal, companion: EnhancementSignal) -> EnhancementPlan | None:
-    """Best weights for parent + companion, or None if the pair is not worth a backtest.
+    """Shrunk weights for parent + companion, or None if the pair is not worth a backtest.
 
     With daily Sharpe s1, s2 (companion flipped if it loses money) and correlation rho,
-    the best mix puts u1 = s1 - rho*s2 and u2 = s2 - rho*s1 units of volatility on each
-    side and earns sqrt((s1^2 + s2^2 - 2*rho*s1*s2) / (1 - rho^2)). A companion that
-    needs a negative weight, or that adds less than MIN_EXPECTED_GAIN, is skipped.
+    the unconstrained Sharpe-optimal volatility shares u1 = s1 - rho*s2 and u2 = s2 - rho*s1
+    must both be positive, and both halves of the overlapping history must preserve the
+    companion's return sign and stay within MAX_SUBPERIOD_CORRELATION. The volatility
+    share is then shrunk halfway toward equal-volatility (1:1), capped at MAX_WEIGHT, and
+    the expected Sharpe and Fitness gains are computed from that actual weight.
     """
     days = sorted(set(parent.daily_pnl) & set(companion.daily_pnl))
     if len(days) < MIN_OVERLAP_DAYS:
@@ -133,8 +231,19 @@ def plan_enhancement(parent: EnhancementSignal, companion: EnhancementSignal) ->
     u1, u2 = s1 - rho * s2, s2 - rho * s1
     if u1 <= 0 or u2 <= 0:
         return None
-    sharpe_gain = math.sqrt((s1 * s1 + s2 * s2 - 2 * rho * s1 * s2) / (1 - rho * rho)) / s1
-    weight = min(MAX_WEIGHT, max(MIN_WEIGHT, float(f"{(u2 / sd_y) / (u1 / sd_x):.2g}")))
+    if not _subperiods_consistent(x, y, sign):
+        return None
+    optimal_vol_share = u2 / (u1 + u2)
+    shrunk_vol_share = (1.0 - WEIGHT_SHRINKAGE) * optimal_vol_share + WEIGHT_SHRINKAGE * 0.5
+    raw_weight = (shrunk_vol_share / (1.0 - shrunk_vol_share)) * (sd_x / sd_y)
+    weight = min(MAX_WEIGHT, max(MIN_WEIGHT, float(f"{raw_weight:.2g}")))
+    v1, v2 = sd_x, weight * sd_y
+    combined_vol = math.sqrt(v1 * v1 + v2 * v2 + 2.0 * rho * v1 * v2)
+    if combined_vol == 0:
+        return None
+    sharpe_gain = ((v1 * s1 + v2 * s2) / combined_vol) / s1
+    if not math.isfinite(sharpe_gain) or sharpe_gain <= 1.0:
+        return None
     gain = sharpe_gain
     if parent.metrics is not None and companion.metrics is not None:
         gain = _fitness_gain(parent.metrics, companion.metrics, weight, sharpe_gain)
@@ -168,16 +277,21 @@ def iter_combo_enhancement_leaves(
     catalog: GenerationCatalog,
     *,
     limit: int = MAX_LEAVES_PER_PARENT,
+    max_terms: int = MAX_COMBO_TERMS,
     accept: Callable[[EnhancementPlan, EnhancementSignal], bool] | None = None,
 ) -> Iterator[ComboEnhancementLeaf]:
     """Up to ``limit`` locally valid children, largest expected gain first.
 
-    ``accept`` may veto a pair before it counts toward the limit, so a vetoed pair hands
-    its place to the next best one instead of leaving the parent with fewer children.
+    Skips pairs whose total additive signal terms exceed ``max_terms``. ``accept`` may
+    veto a pair before it counts toward the limit, so a vetoed pair hands its place to
+    the next best one instead of leaving the parent with fewer children.
     """
+    parent_terms = additive_terms(parent_expression)
     plans = []
     for companion in companions:
         if companion.alpha_id == parent.alpha_id:
+            continue
+        if parent_terms + additive_terms(companion.expression) > max_terms:
             continue
         plan = plan_enhancement(parent, companion)
         if plan is not None:

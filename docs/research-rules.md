@@ -66,19 +66,21 @@ zscore(parent) + w * zscore(companion)
 ```
 
 - A side that is a single `rank(...)` drops the `zscore` and its weight is multiplied by √12 (both forms backtest the same, with one less nesting level).
-- Companion requirements: |Sharpe| ≥0.7, daily-return correlation with the parent ≤0.5, no CONCENTRATED_WEIGHT failure.
-- The weight is the Sharpe-optimal mix of the two daily return curves. Children whose estimated Fitness gain is under 5% are skipped.
+- Companion requirements: |Sharpe| ≥0.7, daily-return correlation with the parent ≤0.5, no CONCENTRATED_WEIGHT failure, and the combined formula stays at or below **4 additive signal terms**.
+- **Signal diversity**: a companion must contribute at least one new signal field not already in the parent; when both parent and companion are single-term (1-term + 1-term) formulas, they must also come from different catalog categories.
+- **Sub-period consistency**: splitting the overlapping daily-PnL history in half, both halves must keep the companion's full-sample return direction and stay at correlation ≤0.65.
+- **Shrunk weight**: the Sharpe-optimal volatility share is shrunk 50% toward equal volatility (`1:1`), capped at weight `2.5`, and expected Sharpe and Fitness gains are computed from that actual weight. Children whose estimated Fitness gain is under 5% are skipped.
 - Near-identical companions count as one idea, and each companion serves at most 3 parents, so lineages don't converge.
 - **Cross-lineage veto**: before backtesting, the child's returns are predicted as "parent curve + weight × companion curve" and compared with other lineages' qualified formulas, submitted alphas and children already chosen this cycle. At ≥0.7 the child is skipped and the next candidate takes the slot.
 - The child stays in the parent's lineage and shares its budget; it counts as effective only if its Fitness beats the parent's.
 - Estimates use in-sample curves and lean optimistic; real backtests decide.
 
-**Lineage merge** (aiming at EXCELLENT): a GOOD-or-better parent may also take a GOOD-or-better, unsubmitted qualified alpha from **another lineage** as its companion, written the same way.
+**Lineage merge** (aiming at EXCELLENT): a GOOD-or-better parent may also take a GOOD-or-better, unsubmitted qualified alpha from **another lineage** as its companion, written the same way (subject to the same ≤4 signal-term limit, signal-diversity, sub-period consistency and shrunk-weight rules).
 - Only pairs expected at Fitness ≥ 2.0 (around EXCELLENT) are tried; the higher-Sharpe side leads and the other joins at its weight.
 - Qualified alphas are first grouped into ideas (correlation > 0.7); each idea is represented by its best-Fitness, plainest formula.
 - Each alpha joins at most one merge per cycle, with at most 10 merges per cycle.
 - Only a lineage's best-Fitness alpha leads a merge; weaker versions in the same lineage do not merge.
-- Pairs holding more than 4 signal terms between them are not merged: once both sides are mixes, adding their return curves stops predicting the child (one expected 2.6 came out at 1.98), and further layers mostly fit the past.
+- Pairs holding more than 4 signal terms between them are not combined or merged: once mixes grow past four terms, adding return curves stops predicting the child (one 3+3 merge expected 2.6 came out at 1.98), and further layers mostly fit the past.
 - A merge is checked only against **submitted alphas** and this cycle's children (skipped at ≥ 0.7), not against unsubmitted qualified alphas of other lineages: those are mostly variants of its two sources' ideas, and quality-first submission puts them behind a successful merge.
 - Local edits rarely lift an already tuned GOOD alpha, so this is focused optimization's main route to EXCELLENT; estimates lean optimistic and real backtests decide.
 - When a qualified parent has a planned combo (including a lineage merge), the combo comes before every other mutation, after only that parent's learned action preferences.

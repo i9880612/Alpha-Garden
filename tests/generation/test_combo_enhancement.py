@@ -144,3 +144,138 @@ def test_a_rank_parent_and_rank_companion_drop_the_zscore_layer_with_matching_we
     assert plain.change.after == f"rank(close)+{weight:g}*rank(-ts_delta(open,5))"
     # A zscore companion against a rank parent divides by it.
     assert scaled.change.after == f"rank(close)+{float(f'{weight / RANK_ZSCORE_SCALE:.2g}'):g}*zscore(ts_delta(open,5))"
+
+
+def test_subperiod_sign_reversal_is_rejected():
+    start = date(2020, 1, 1)
+    rng = random.Random(11)
+    p_noise = [rng.gauss(0, 1) for _ in range(300)]
+    c_noise = random.Random(29)
+    parent = EnhancementSignal(
+        "p",
+        parse_formula("rank(close)").expression,
+        {(start + timedelta(days=i)).isoformat(): 0.15 + p_noise[i] for i in range(300)},
+    )
+    # Positive overall mean (+0.15), but loses money in the second half (-0.10).
+    h2_losing = EnhancementSignal(
+        "c2",
+        parse_formula("rank(open)").expression,
+        {
+            (start + timedelta(days=i)).isoformat(): (0.40 if i < 150 else -0.10) + c_noise.gauss(0, 1)
+            for i in range(300)
+        },
+    )
+    assert plan_enhancement(parent, h2_losing) is None
+    # Positive overall mean, but loses money in the first half.
+    c_noise_2 = random.Random(31)
+    h1_losing = EnhancementSignal(
+        "c1",
+        parse_formula("rank(open)").expression,
+        {
+            (start + timedelta(days=i)).isoformat(): (-0.10 if i < 150 else 0.40) + c_noise_2.gauss(0, 1)
+            for i in range(300)
+        },
+    )
+    assert plan_enhancement(parent, h1_losing) is None
+
+
+def test_subperiod_correlation_drift_is_rejected():
+    start = date(2020, 1, 1)
+    r1, r2 = random.Random(41), random.Random(43)
+    p_vals = [0.18 + r1.gauss(0, 1) for _ in range(400)]
+    indep = [r2.gauss(0, 1) for _ in range(400)]
+    parent = EnhancementSignal(
+        "p",
+        parse_formula("rank(close)").expression,
+        {(start + timedelta(days=i)).isoformat(): p_vals[i] for i in range(400)},
+    )
+    # First half negatively correlated, second half strongly correlated (> 0.65),
+    # while overall correlation stays well below MAX_COMPANION_CORRELATION (0.5).
+    drifting = EnhancementSignal(
+        "d",
+        parse_formula("rank(open)").expression,
+        {
+            (start + timedelta(days=i)).isoformat(): (
+                0.20 - 0.5 * p_vals[i] + indep[i]
+                if i < 200
+                else 0.05 + 1.5 * p_vals[i] + 0.5 * indep[i]
+            )
+            for i in range(400)
+        },
+    )
+    assert plan_enhancement(parent, drifting) is None
+
+
+def test_weights_shrink_toward_equal_volatility_cap_and_match_sharpe_gain():
+    from generation.combo_enhancement import MAX_WEIGHT
+    parent = _signal("p", "rank(close)", 0.12, _noise(1))
+    calm_strong = _signal("c", "rank(open)", 0.25, _noise(7), scale=0.05)
+    plan = plan_enhancement(parent, calm_strong)
+    assert plan is not None
+    assert plan.weight == MAX_WEIGHT == 2.5
+
+    days = sorted(set(parent.daily_pnl) & set(calm_strong.daily_pnl))
+    x = [parent.daily_pnl[d] for d in days]
+    y = [calm_strong.daily_pnl[d] for d in days]
+    mx, my = sum(x) / len(x), sum(y) / len(y)
+    sd_x = math.sqrt(sum((v - mx) ** 2 for v in x) / len(x))
+    sd_y = math.sqrt(sum((v - my) ** 2 for v in y) / len(y))
+    s1, s2 = mx / sd_x, (plan.sign * my) / sd_y
+    v1, v2 = sd_x, plan.weight * sd_y
+    expected_sharpe_gain = ((v1 * s1 + v2 * s2) / math.sqrt(v1 * v1 + v2 * v2 + 2.0 * plan.correlation * v1 * v2)) / s1
+    assert math.isclose(plan.sharpe_gain, expected_sharpe_gain, rel_tol=1e-9)
+
+    # Same scale, strong companion: shrunk weight sits strictly between equal-vol (1.0) and pure Markowitz.
+    same_vol = _signal("s", "rank(open)", 0.24, _noise(7), scale=1.0)
+    shrunk_plan = plan_enhancement(parent, same_vol)
+    assert shrunk_plan is not None
+    assert 1.0 < shrunk_plan.weight < 2.5
+
+
+def test_iter_leaves_enforces_max_combo_terms():
+    from generation.combo_enhancement import MAX_COMBO_TERMS
+    assert MAX_COMBO_TERMS == 4
+    catalog = _catalog()
+    four_term_expr = parse_formula("rank(close)+1.1*rank(open)+1.2*rank(volume)+1.3*rank(ts_delta(close,5))").expression
+    parent = EnhancementSignal("p4", four_term_expr, _daily(0.12, _noise(1)))
+    companion = _signal("c", "rank(open)", 0.14, _noise(7))
+    assert list(iter_combo_enhancement_leaves(four_term_expr, parent, (companion,), catalog)) == []
+
+    three_term_expr = parse_formula("rank(close)+1.1*rank(open)+1.2*rank(volume)").expression
+    parent3 = EnhancementSignal("p3", three_term_expr, _daily(0.12, _noise(1)))
+    leaves = list(iter_combo_enhancement_leaves(three_term_expr, parent3, (companion,), catalog))
+    assert len(leaves) == 1
+
+
+def test_has_signal_diversity_enforces_new_fields_and_cross_category_for_single_terms():
+    from generation.combo_enhancement import has_signal_diversity
+    x, d = OperatorParameter("x", "expr"), OperatorParameter("d", "window")
+    g = OperatorParameter("g", "group")
+    operators = (
+        OperatorDefinition("rank", "t", ("REGULAR",), (x,), ("cross_sectional_normalization",), "signal"),
+        OperatorDefinition("ts_delta", "t", ("REGULAR",), (x, d), ("time_series_change",), "signal"),
+        OperatorDefinition("group_rank", "t", ("REGULAR",), (x, g), ("cross_sectional_normalization",), "signal"),
+    )
+    fields = (
+        FieldDefinition("close", "pv1", "Price Volume", None, "MATRIX", 1.0),
+        FieldDefinition("open", "pv1", "Price Volume", None, "MATRIX", 1.0),
+        FieldDefinition("sales", "fnd6", "Fundamental", None, "MATRIX", 0.5),
+        FieldDefinition("sector", "pv1", "Price Volume", None, "GROUP", 1.0),
+    )
+    catalog = GenerationCatalog(CatalogContext("EQUITY", "USA", "TOP3000", 1), fields, operators,
+                                (WindowDefinition(5, "week"),))
+
+    p_close = parse_formula("rank(close)").expression
+    c_same_field = parse_formula("group_rank(ts_delta(close,5),sector)").expression
+    c_same_cat = parse_formula("rank(open)").expression
+    c_diff_cat = parse_formula("rank(sales)").expression
+    p_two_terms = parse_formula("rank(close)+rank(sales)").expression
+
+    # Reusing only the parent's signal field (even with a new GROUP field) is rejected.
+    assert not has_signal_diversity(p_close, c_same_field, catalog)
+    # 1-term + 1-term from the same category is rejected.
+    assert not has_signal_diversity(p_close, c_same_cat, catalog)
+    # 1-term + 1-term across categories is accepted.
+    assert has_signal_diversity(p_close, c_diff_cat, catalog)
+    # Multi-term parent (>1 term) accepts a new signal field even from an existing category.
+    assert has_signal_diversity(p_two_terms, c_same_cat, catalog)
