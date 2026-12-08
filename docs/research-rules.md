@@ -25,7 +25,7 @@ Both modes share the same attempt budgets; switching modes resets nothing.
 - Fundamental fields are referenced directly without `ts_backfill` (the platform already carries them forward; experiments showed nearly identical backtests). Analyst and event fields still use `ts_backfill`.
 - Option fields use `ts_backfill(field, 5)` to fill occasional missing days: on such a day only a few stocks have a value and the book piles into them (CONCENTRATED_WEIGHT failure).
 - Template variants already tested in their old form are not retested in the new form.
-- **Combination templates** take at most 30% of template slots: they add strong parents from different families whose daily returns correlate ≤0.5. Parents correlated >0.7 count as the same idea and share one combination budget. Formulas that failed CONCENTRATED_WEIGHT are never combination parents.
+- **Combination templates** take at most 30% of template slots: they add strong parents from different families whose daily returns correlate ≤0.5 (excluding parents with CONCENTRATED_WEIGHT failures or severe yearly IS decay: recent 2-year average Sharpe ≤0, half or more years non-positive, or recent 2-year Sharpe below 25% of overall |Sharpe|). Parents correlated >0.7 count as the same idea and share one combination budget.
 
 ## 3. Seeds and lineages
 
@@ -66,7 +66,7 @@ zscore(parent) + w * zscore(companion)
 ```
 
 - A side that is a single `rank(...)` drops the `zscore` and its weight is multiplied by √12 (both forms backtest the same, with one less nesting level).
-- Companion requirements: |Sharpe| ≥0.7, daily-return correlation with the parent ≤0.5, no CONCENTRATED_WEIGHT failure, and the combined formula stays at or below **4 additive signal terms**.
+- Companion requirements: |Sharpe| ≥0.7, daily-return correlation with the parent ≤0.5, no CONCENTRATED_WEIGHT failure, yearly IS stability when ≥4 IS years are recorded (recent 2-year average Sharpe >0, fewer than half non-positive years, and recent 2-year Sharpe ≥25% of overall |Sharpe|), and the combined formula stays at or below **4 additive signal terms**.
 - **Signal diversity**: a companion must contribute at least one new signal field not already in the parent; when both parent and companion are single-term (1-term + 1-term) formulas, they must also come from different catalog categories.
 - **Sub-period consistency**: splitting the overlapping daily-PnL history in half, both halves must keep the companion's full-sample return direction and stay at correlation ≤0.65.
 - **Shrunk weight**: the Sharpe-optimal volatility share is shrunk 50% toward equal volatility (`1:1`), capped at weight `2.5`, and expected Sharpe and Fitness gains are computed from that actual weight. Children whose estimated Fitness gain is under 5% are skipped.
@@ -75,7 +75,7 @@ zscore(parent) + w * zscore(companion)
 - The child stays in the parent's lineage and shares its budget; it counts as effective only if its Fitness beats the parent's.
 - Estimates use in-sample curves and lean optimistic; real backtests decide.
 
-**Lineage merge** (aiming at EXCELLENT): a GOOD-or-better parent may also take a GOOD-or-better, unsubmitted qualified alpha from **another lineage** as its companion, written the same way (subject to the same ≤4 signal-term limit, signal-diversity, sub-period consistency and shrunk-weight rules).
+**Lineage merge** (aiming at EXCELLENT): a GOOD-or-better parent may also take a GOOD-or-better, unsubmitted qualified alpha from **another lineage** as its companion, written the same way (subject to the same ≤4 signal-term limit, signal-diversity, sub-period consistency, shrunk-weight, and yearly IS stability rules with the 30% submission recent-Sharpe floor).
 - Only pairs expected at Fitness ≥ 2.0 (around EXCELLENT) are tried; the higher-Sharpe side leads and the other joins at its weight.
 - Qualified alphas are first grouped into ideas (correlation > 0.7); each idea is represented by its best-Fitness, plainest formula.
 - Each alpha joins at most one merge per cycle, with at most 10 merges per cycle.
@@ -121,9 +121,9 @@ A lower local correlation is not a successful repair; only platform checks decid
 - Formulas that pass and are graded Spectacular enter the submission queue. Other qualified formulas keep being researched and move to the qualified archive once their budget is used up or a better descendant takes over.
 
 **Submission order (quality first)**:
-- Sorted by grade → Fitness → Sharpe, best first; how many other candidates a formula blocks only matters on ties.
+- Sorted by grade → yearly IS stability → Fitness → Sharpe, best first; how many other candidates a formula blocks only matters on ties. When ≥4 IS years are recorded, formulas whose recent 2-year average Sharpe ≤0, half or more years are non-positive, or recent 2-year Sharpe drops below 30% of overall |Sharpe| rank behind stable formulas of the same grade.
 - A weaker formula (including one still being optimized) never blocks a stronger one from going first.
-- **Only the peak of each lineage is submitted**: of highly correlated 1.50 → 1.60 → 1.70, only 1.70 is submitted, while weaker levels wait in the archive, so weak submissions don't drag down the score or use up SC room. The peak uses the submission order: grade → Fitness → Sharpe.
+- **Only the peak of each lineage is submitted**: of highly correlated 1.50 → 1.60 → 1.70, only 1.70 is submitted, while weaker levels wait in the archive, so weak submissions don't drag down the score or use up SC room. The peak uses the submission order: grade → yearly IS stability → Fitness → Sharpe.
 - Only a lineage's contender (its best formula not ruled out by submitted alphas) is protected from being blocked; siblings and lower rungs of other lineages are never submitted, so they no longer hold candidates back.
 - The order is recomputed after every submission.
 

@@ -31,6 +31,7 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
+from evaluation.yearly import assess_yearly_stability
 from generation.catalog import GenerationCatalog
 from generation.combo_enhancement import (
     COMBO_ENHANCEMENT,
@@ -46,7 +47,11 @@ from generation.combo_enhancement import (
 )
 from generation.ideas import COMBO_TEMPLATE_ID
 from generation.parser import FormulaSyntaxError, parse_formula
-from persistence.backtests import BacktestMutationRecord, BacktestSnapshot
+from persistence.backtests import (
+    BacktestMutationRecord,
+    BacktestSnapshot,
+    list_backtest_yearly_stats,
+)
 from persistence.pnl import list_pnl_series
 from persistence.submission_checks import list_submission_checks
 from persistence.submissions import list_platform_submitted_alphas
@@ -314,15 +319,28 @@ def _merge_sources(connection: sqlite3.Connection, account_scope: str, lineage
         if (row is not None and row[2] and row[2] not in submitted
                 and (row[7] or "").upper() in MERGE_GRADES and None not in row[3:7]):
             rows.append(row)
+    yearly_by_task = list_backtest_yearly_stats(connection, task_ids=frozenset(row[0] for row in rows))
+    stabilities = {
+        row[0]: assess_yearly_stability(yearly_by_task.get(row[0]), overall_sharpe=row[3])
+        for row in rows
+    }
+
+    def _stable_tier(task_id: str) -> int:
+        stability = stabilities.get(task_id)
+        return 0 if (stability is not None and not stability.submission_stable) else 1
+
     peaks: dict[str, str] = {}
-    for row in sorted(rows, key=lambda row: (-abs(row[4]), -abs(row[3]), row[2])):
+    for row in sorted(rows, key=lambda row: (-_stable_tier(row[0]), -abs(row[4]), -abs(row[3]), row[2])):
         peaks.setdefault(lineage(row[0]), row[2])
     series = _daily_series(connection, account_scope, frozenset(row[2] for row in rows))
     # One alpha per idea: the best Fitness, then the plainest formula (a near-copy such
     # as zscore(zscore(normalize(x))+...) adds nothing but length to a merge).
-    rows.sort(key=lambda row: (-abs(row[4]), len(row[1]), row[2]))
+    rows.sort(key=lambda row: (-_stable_tier(row[0]), -abs(row[4]), len(row[1]), row[2]))
     sources: dict[str, tuple[EnhancementSignal, str]] = {}
     for task_id, formula, alpha_id, sharpe, fitness, returns, turnover, _ in rows:
+        stability = stabilities.get(task_id)
+        if stability is not None and not stability.submission_stable:
+            continue
         daily = series.get(alpha_id)
         if not daily:
             continue
@@ -341,7 +359,7 @@ def _merge_sources(connection: sqlite3.Connection, account_scope: str, lineage
 
 def _companions(connection: sqlite3.Connection, account_scope: str) -> tuple[EnhancementSignal, ...]:
     rows = connection.execute(
-        """SELECT t.formula, t.platform_alpha_id, r.sharpe, r.fitness, r.returns, r.turnover
+        """SELECT t.task_id, t.formula, t.platform_alpha_id, r.sharpe, r.fitness, r.returns, r.turnover
            FROM formula_ideas i
            JOIN backtest_tasks t ON t.task_id = i.task_id
            JOIN backtest_results r ON r.task_id = i.task_id
@@ -353,10 +371,14 @@ def _companions(connection: sqlite3.Connection, account_scope: str) -> tuple[Enh
                              AND k.check_name = 'CONCENTRATED_WEIGHT' AND k.status = 'FAIL')""",
         (account_scope, COMBO_TEMPLATE_ID, MIN_COMPANION_ABS_SHARPE),
     ).fetchall()
-    rows = sorted(rows, key=lambda row: (-abs(row[2]), row[1]))
-    series = _daily_series(connection, account_scope, frozenset(row[1] for row in rows))
+    rows = sorted(rows, key=lambda row: (-abs(row[3]), row[2]))
+    yearly_by_task = list_backtest_yearly_stats(connection, task_ids=frozenset(row[0] for row in rows))
+    series = _daily_series(connection, account_scope, frozenset(row[2] for row in rows))
     leaders: list[EnhancementSignal] = []
-    for formula, alpha_id, sharpe, fitness, returns, turnover in rows:
+    for task_id, formula, alpha_id, sharpe, fitness, returns, turnover in rows:
+        stability = assess_yearly_stability(yearly_by_task.get(task_id), overall_sharpe=sharpe)
+        if stability is not None and not stability.companion_stable:
+            continue
         daily = series.get(alpha_id)
         if not daily:
             continue

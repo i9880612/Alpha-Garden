@@ -11,7 +11,12 @@ SRC_ROOT = Path(__file__).resolve().parents[2] / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-from execution.backtests import prepare_backtest_task, record_submission_accepted
+from execution.backtests import (
+    apply_backtest_detail,
+    prepare_backtest_task,
+    record_backtest_yearly_stats,
+    record_submission_accepted,
+)
 from execution.combo_enhancement import MAX_LINEAGES_PER_COMPANION, load_combo_enhancement_leaves
 from generation.catalog import (
     CatalogContext,
@@ -32,8 +37,10 @@ from persistence.database import open_database
 from persistence.formula_ideas import FormulaIdeaRecord, record_formula_idea
 from persistence.pnl import save_pnl_series
 from persistence.schema import initialize_database_schema
-from tests.execution.test_qualified_archive import CREATED, STARTED, complete_candidate, prepare_candidate
-from tests.learning.test_seed_correlation import series
+from persistence.submission_checks import SubmissionCheckRecord, save_submission_check
+from tests.execution.test_qualified_archive import CREATED, FINISHED, STARTED, complete_candidate, prepare_candidate
+from tests.learning.test_seed_correlation import independent_series, series
+from worldquant.backtests import BacktestCheck, BacktestDetail, BacktestYearlyStat
 
 
 class ComboEnhancementCompanionTests(unittest.TestCase):
@@ -231,7 +238,7 @@ class ComboEnhancementCompanionTests(unittest.TestCase):
             self.assertEqual(len(self._merge_calls(connection, peak)), 1)
 
     def _complete_formula(self, connection, formula, *, sharpe=1.5, grade="GOOD", qualified=True,
-                          idea_family=None):
+                          idea_family=None, yearly_sharpes=None):
         count = connection.execute("SELECT COUNT(*) FROM backtest_tasks").fetchone()[0] + 1
         snap = prepare_backtest_task(
             connection, account_scope="group-account", formula=formula,
@@ -240,7 +247,32 @@ class ComboEnhancementCompanionTests(unittest.TestCase):
         snap = record_submission_accepted(
             connection, snap.task.task_id, remote_id=f"simulation-custom-{count}", observed_at=STARTED,
         )
-        completed = complete_candidate(connection, snap, sharpe=sharpe, grade=grade, qualified=qualified)
+        if yearly_sharpes is None:
+            completed = complete_candidate(connection, snap, sharpe=sharpe, grade=grade, qualified=qualified)
+        else:
+            checks = tuple(BacktestCheck(
+                name, "PASS" if qualified or name not in {"LOW_SHARPE", "LOW_FITNESS"} else "FAIL",
+                None, None, None,
+            ) for name in (
+                "LOW_SHARPE", "LOW_FITNESS", "LOW_SUB_UNIVERSE_SHARPE", "CONCENTRATED_WEIGHT",
+                "LOW_TURNOVER", "HIGH_TURNOVER", "MATCHES_COMPETITION", "SELF_CORRELATION",
+            ))
+            apply_backtest_detail(connection, snap.task.task_id, BacktestDetail(
+                platform_alpha_id=f"alpha-{snap.task.task_id}", sharpe=sharpe, fitness=1.6,
+                turnover=0.12, returns=0.08, drawdown=0.04, margin=0.001,
+                book_size=20_000_000, pnl=100_000, checks=checks, grade=grade,
+            ), observed_at=FINISHED)
+            stats = tuple(
+                BacktestYearlyStat(2019 + idx, 100_000, 20_000_000, 0.12, val, 0.08, 0.04, 0.001, 1.5, 100, 100, "IS")
+                for idx, val in enumerate(yearly_sharpes)
+            )
+            completed = record_backtest_yearly_stats(connection, snap.task.task_id, stats, observed_at=FINISHED)
+            save_submission_check(connection, SubmissionCheckRecord(
+                snap.task.task_id, FINISHED,
+                json.dumps({"is": {"checks": [{"name": c.name, "result": c.status} for c in checks]}}),
+                None,
+            ))
+            save_pnl_series(connection, independent_series(completed.task.platform_alpha_id))
         if idea_family is not None:
             record_formula_idea(connection, FormulaIdeaRecord(
                 completed.task.task_id, f"idea_{count}", idea_family, ("x",), "test"))
@@ -312,6 +344,47 @@ class ComboEnhancementCompanionTests(unittest.TestCase):
         self.assertEqual(merge_seen, [diff_cat_merge.task.platform_alpha_id])
         for blocked in (same_cat_merge, reuse_field_merge):
             self.assertNotIn(blocked.task.platform_alpha_id, merge_seen)
+
+    def test_yearly_decaying_companions_and_merge_sources_are_filtered(self):
+        with open_database(self.database_path) as connection:
+            parent = self._complete_formula(
+                connection, "rank(close)", sharpe=1.9, grade="GOOD",
+                yearly_sharpes=(1.8, 1.9, 1.8, 2.0, 1.9),
+            )
+            decayed_comp = self._complete_formula(
+                connection, "rank(open)", sharpe=1.4, qualified=False, idea_family="valuation",
+                yearly_sharpes=(2.4, 2.2, 1.8, -0.1, 0.0),
+            )
+            steady_comp = self._complete_formula(
+                connection, "rank(sales)", sharpe=1.0, qualified=False, idea_family="valuation",
+                yearly_sharpes=(1.0, 1.1, 0.9, 1.0, 1.1),
+            )
+            decayed_merge = self._complete_formula(
+                connection, "rank(vwap)", sharpe=1.6, grade="GOOD",
+                yearly_sharpes=(2.5, 2.3, 2.1, -0.2, 0.1),
+            )
+            steady_merge = self._complete_formula(
+                connection, "rank(assets)", sharpe=1.4, grade="GOOD",
+                yearly_sharpes=(1.3, 1.4, 1.5, 1.4, 1.5),
+            )
+
+            ordinary_seen = {}
+            merge_seen = []
+
+            def capture(expression, parent_signal, companions, cat, **kwargs):
+                if kwargs.get("limit") == 1:
+                    merge_seen.extend(c.alpha_id for c in companions)
+                else:
+                    ordinary_seen[parent_signal.alpha_id] = [c.alpha_id for c in companions]
+                return iter(())
+
+            with patch("execution.combo_enhancement.iter_combo_enhancement_leaves", side_effect=capture):
+                load_combo_enhancement_leaves(
+                    connection, None, account_scope="group-account",
+                    parents=(parent,), mutations=list_backtest_mutations(connection))
+
+        self.assertEqual(ordinary_seen[parent.task.platform_alpha_id], [steady_comp.task.platform_alpha_id])
+        self.assertEqual(merge_seen, [steady_merge.task.platform_alpha_id])
 
 
 def test_additive_terms_look_through_reshapers_and_weights():

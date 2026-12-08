@@ -1,6 +1,7 @@
 import math
 from types import SimpleNamespace
 
+from persistence.backtests import BacktestYearlyStatRecord
 from submission.opportunities import select_submission_opportunities
 from tests.learning.test_seed_correlation import candidate, reference, series
 
@@ -148,3 +149,43 @@ def test_only_a_lineage_contender_is_protected_across_lineages():
     # When the correlated formula is its lineage's best, it is still protected.
     assert select_submission_opportunities((candidate,), (rung,), (), data,
                                           lineage_roots={"rung": "one", "cand": "two"}) == ()
+
+
+def _is_years(task_id, sharpes):
+    return tuple(
+        BacktestYearlyStatRecord(
+            task_id=task_id, year=2019 + idx, pnl=100_000.0, book_size=20_000_000.0,
+            long_count=100, short_count=100, turnover=0.12, sharpe=val,
+            returns=0.08, drawdown=0.04, margin=0.001, fitness=1.5, stage="IS",
+        )
+        for idx, val in enumerate(sharpes)
+    )
+
+
+def test_yearly_stability_prefers_steady_alpha_within_same_grade_and_lineage_peak():
+    decaying = formula("decaying", 2.0, grade="GOOD")
+    decaying.result.fitness = 1.95
+    decaying.yearly_stats = _is_years("decaying", (3.2, 2.8, 1.9, -0.1, 0.0))
+
+    steady = formula("steady", 1.85, grade="GOOD")
+    steady.result.fitness = 1.80
+    steady.yearly_stats = _is_years("steady", (1.7, 1.9, 1.8, 1.9, 1.9))
+
+    data = curves("decaying", "steady")
+    # Same lineage: healthy formula becomes the submitted peak ahead of the decayed higher-Fitness rung.
+    assert select_submission_opportunities(
+        (decaying, steady), (), (), data,
+        lineage_roots={"decaying": "seed", "steady": "seed"},
+    ) == ("steady",)
+    # Across lineages: an unstable protected formula no longer holds back a steady peer of the same grade.
+    assert select_submission_opportunities(
+        (steady,), (decaying,), (), data,
+        lineage_roots={"decaying": "one", "steady": "two"},
+    ) == ("steady",)
+    # Higher grade still wins over lower grade regardless of stability tier.
+    higher_grade = formula("higher_grade", 2.0, grade="EXCELLENT")
+    higher_grade.result.fitness = 2.05
+    higher_grade.yearly_stats = _is_years("higher_grade", (3.5, 3.0, 2.0, -0.1, 0.0))
+    assert select_submission_opportunities(
+        (steady, higher_grade), (), (), (*curves("steady"), series("higher_grade", [math.cos(i) for i in range(300)])),
+    ) == ("higher_grade", "steady")

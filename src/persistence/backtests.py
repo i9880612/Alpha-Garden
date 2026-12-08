@@ -576,6 +576,28 @@ def get_backtest_yearly_stats(
     return tuple(_yearly_stat_from_row(row) for row in rows)
 
 
+def list_backtest_yearly_stats(
+    connection: sqlite3.Connection,
+    *,
+    task_ids: frozenset[str],
+) -> dict[str, tuple[BacktestYearlyStatRecord, ...]]:
+    if not task_ids:
+        return {}
+    grouped: dict[str, list[BacktestYearlyStatRecord]] = defaultdict(list)
+    rows = connection.execute(
+        """
+        SELECT * FROM backtest_yearly_stats
+        WHERE task_id IN (SELECT value FROM json_each(?))
+        ORDER BY task_id, stage, year
+        """,
+        (json.dumps(sorted(task_ids)),),
+    ).fetchall()
+    for row in rows:
+        record = _yearly_stat_from_row(row)
+        grouped[record.task_id].append(record)
+    return {task_id: tuple(records) for task_id, records in grouped.items()}
+
+
 def get_backtest_mutation(
     connection: sqlite3.Connection,
     child_task_id: str,

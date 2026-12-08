@@ -5,6 +5,7 @@ import json
 import sqlite3
 from pathlib import Path
 
+from evaluation.yearly import assess_yearly_stability
 from execution.progress import phase
 from generation.catalog import GenerationCatalog
 from generation.field_profiles import (
@@ -24,6 +25,7 @@ from generation.ideas import (
     plan_combo_variants,
 )
 from generation.parser import FormulaSyntaxError, parse_formula
+from persistence.backtests import list_backtest_yearly_stats
 from persistence.catalog import FieldCatalogContext, list_field_catalog
 from persistence.pnl import list_pnl_series
 
@@ -104,7 +106,7 @@ def load_combo_variants(
 ) -> tuple[IdeaVariant, ...]:
     """Combos from this account's completed single-template backtests with daily PnL."""
     rows = connection.execute(
-        """SELECT i.template_id, i.family, i.field_ids_json, i.hypothesis,
+        """SELECT i.task_id, i.template_id, i.family, i.field_ids_json, i.hypothesis,
                   t.formula, t.platform_alpha_id, r.sharpe
            FROM formula_ideas i
            JOIN backtest_tasks t ON t.task_id = i.task_id
@@ -121,17 +123,21 @@ def load_combo_variants(
     ).fetchall()
     if len(rows) < 2:
         return ()
+    yearly_by_task = list_backtest_yearly_stats(connection, task_ids=frozenset(row[0] for row in rows))
     series = {
         record.platform_alpha_id: _daily_changes(record.points)
         for record in list_pnl_series(
             connection,
-            platform_alpha_ids=frozenset(row[5] for row in rows),
+            platform_alpha_ids=frozenset(row[6] for row in rows),
             account_scope=account_scope,
         )
         if record.points
     }
     parents = []
-    for template_id, family, field_ids_json, hypothesis, formula, alpha_id, sharpe in rows:
+    for task_id, template_id, family, field_ids_json, hypothesis, formula, alpha_id, sharpe in rows:
+        stability = assess_yearly_stability(yearly_by_task.get(task_id), overall_sharpe=sharpe)
+        if stability is not None and not stability.companion_stable:
+            continue
         daily = series.get(alpha_id)
         if not daily:
             continue

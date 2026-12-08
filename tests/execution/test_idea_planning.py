@@ -11,12 +11,18 @@ SRC_ROOT = Path(__file__).resolve().parents[2] / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
+from execution.backtests import (
+    apply_backtest_detail,
+    prepare_backtest_task,
+    record_backtest_yearly_stats,
+    record_submission_accepted,
+)
 from execution.backtest_batches import (
     AutomatedCandidateBacktest,
     prepare_automated_candidate_backtest_batch,
 )
 from execution.catalog import load_generation_catalog
-from execution.idea_planning import field_profiles_path, load_idea_pool
+from execution.idea_planning import field_profiles_path, load_combo_variants, load_idea_pool
 from execution.progress import LOGGER_NAME
 from execution.runs import (
     AutomatedRunLimits,
@@ -39,9 +45,16 @@ from persistence.catalog import (
     replace_window_catalog,
 )
 from persistence.database import open_database
-from persistence.formula_ideas import get_run_idea_percent, list_formula_ideas
+from persistence.formula_ideas import (
+    FormulaIdeaRecord,
+    get_run_idea_percent,
+    list_formula_ideas,
+    record_formula_idea,
+)
+from persistence.pnl import save_pnl_series
 from persistence.schema import initialize_database_schema
-from worldquant.backtests import BacktestSettings
+from tests.learning.test_seed_correlation import independent_series, series
+from worldquant.backtests import BacktestCheck, BacktestDetail, BacktestSettings, BacktestYearlyStat, STANDARD_REGULAR_CHECK_NAMES
 
 ACCOUNT = "lab-account"
 CONTEXT = FieldCatalogContext("EQUITY", "USA", "TOP3000", 1)
@@ -244,6 +257,54 @@ class IdeaRunAndBatchTests(unittest.TestCase):
         self.assertEqual(formulas[ideas[0].task_id], variant.formula)
         self.assertEqual((ideas[0].template_id, ideas[0].family, ideas[0].field_ids),
                          ("reversal", "price_action", variant.field_ids))
+
+    def _completed_idea_parent(self, connection, *, formula, family, template_id, sharpe,
+                               yearly_sharpes, curve):
+        count = connection.execute("SELECT COUNT(*) FROM backtest_tasks").fetchone()[0] + 1
+        snap = prepare_backtest_task(
+            connection, account_scope=ACCOUNT, formula=formula,
+            settings={"delay": 1}, created_at=SYNCED_AT,
+        )
+        snap = record_submission_accepted(
+            connection, snap.task.task_id, remote_id=f"sim-idea-{count}", observed_at=SYNCED_AT,
+        )
+        checks = tuple(BacktestCheck(name, "PASS", None, None, None) for name in STANDARD_REGULAR_CHECK_NAMES)
+        alpha_id = f"alpha-idea-{count}"
+        apply_backtest_detail(connection, snap.task.task_id, BacktestDetail(
+            platform_alpha_id=alpha_id, sharpe=sharpe, fitness=1.2, turnover=0.12,
+            returns=0.08, drawdown=0.04, margin=0.001, book_size=20_000_000,
+            pnl=100_000, checks=checks, grade="AVERAGE",
+        ), observed_at=SYNCED_AT)
+        stats = tuple(
+            BacktestYearlyStat(2019 + idx, 100_000, 20_000_000, 0.12, val, 0.08, 0.04, 0.001, 1.2, 100, 100, "IS")
+            for idx, val in enumerate(yearly_sharpes)
+        )
+        record_backtest_yearly_stats(connection, snap.task.task_id, stats, observed_at=SYNCED_AT)
+        record_formula_idea(connection, FormulaIdeaRecord(snap.task.task_id, template_id, family, ("close",), "test"))
+        save_pnl_series(connection, curve(alpha_id))
+
+    def test_load_combo_variants_skips_yearly_decaying_parents(self):
+        import math
+        with open_database(self.database_path) as connection:
+            catalog = load_generation_catalog(connection, CONTEXT, account_scope=ACCOUNT)
+            self._completed_idea_parent(
+                connection, formula="rank(close)", family="price_action", template_id="reversal",
+                sharpe=1.5, yearly_sharpes=(1.4, 1.5, 1.6, 1.4, 1.5),
+                curve=lambda aid: series(aid, [math.sin(i * 0.25) for i in range(300)], account=ACCOUNT),
+            )
+            self._completed_idea_parent(
+                connection, formula="rank(vwap)", family="valuation", template_id="value",
+                sharpe=1.4, yearly_sharpes=(1.3, 1.4, 1.5, 1.3, 1.4),
+                curve=lambda aid: series(aid, [math.cos(i * 0.37) for i in range(300)], account=ACCOUNT),
+            )
+            self._completed_idea_parent(
+                connection, formula="rank(returns)", family="quality", template_id="quality",
+                sharpe=1.8, yearly_sharpes=(2.8, 2.6, 2.0, -0.2, 0.0),
+                curve=lambda aid: independent_series(aid, account=ACCOUNT),
+            )
+            variants = load_combo_variants(connection, catalog, account_scope=ACCOUNT)
+        self.assertEqual(len(variants), 1)
+        self.assertNotIn("returns", variants[0].formula)
 
 
 if __name__ == "__main__":

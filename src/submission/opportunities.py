@@ -2,6 +2,7 @@
 from evaluation.correlation import (
     CORRELATION_CALENDAR_YEARS, CORRELATION_CUTOFF, MIN_CORRELATION_INTERVALS, correlation_check,
 )
+from evaluation.yearly import assess_yearly_stability
 from learning.pnl import PnlCorrelations
 from learning.seed_correlation import assess_seed_correlation
 from persistence.backtests import BacktestSnapshot
@@ -20,15 +21,15 @@ def select_submission_opportunities(
 ) -> tuple[str, ...]:
     """Return independent next steps; recompute after each confirmed submission.
 
-    Quality comes first: higher grade, then Fitness, then Sharpe, and only then the
-    step that blocks the fewest other eligible formulas. Submitting weaker alphas
-    first would bank more of them through the platform's 10% rule, but weak
-    submissions lower quality-weighted scores and can block a stronger alpha for
-    good. For the same reason a protected formula (still being optimized) holds a
-    candidate back only if it is at least as good. This is a deterministic local
-    ordering, not a claim of global portfolio optimality. Correlation is pairwise,
-    never a transitive family group. The caller must partition accounts and apply
-    UI/source filters afterwards.
+    Quality comes first: higher grade, then yearly IS stability within the grade,
+    then Fitness, then Sharpe, and only then the step that blocks the fewest other
+    eligible formulas. Submitting weaker or severely decaying alphas first would bank
+    more of them through the platform's 10% rule, but weak submissions lower
+    quality-weighted scores and can block a stronger alpha for good. For the same
+    reason a protected formula (still being optimized) holds a candidate back only if
+    it is at least as good. This is a deterministic local ordering, not a claim of
+    global portfolio optimality. Correlation is pairwise, never a transitive family
+    group. The caller must partition accounts and apply UI/source filters afterwards.
 
     When lineage_roots maps task ids to their research lineage root, only the peak
     formula of each lineage is ever submitted. Weaker rungs stay in the qualified
@@ -57,7 +58,12 @@ def select_submission_opportunities(
     def quality(snapshot):
         result = snapshot.result
         grade = grades.index(result.grade) if result.grade in grades else -1
-        return (grade, result.fitness, result.sharpe)
+        stability = assess_yearly_stability(
+            getattr(snapshot, "yearly_stats", None),
+            overall_sharpe=result.sharpe,
+        )
+        stable_tier = 0 if (stability is not None and not stability.submission_stable) else 1
+        return (grade, stable_tier, result.fitness, result.sharpe)
 
     def same_lineage(first, second):
         if lineage_roots is None:
@@ -126,9 +132,8 @@ def select_submission_opportunities(
             if snapshot.result is None or snapshot.result.grade not in grades:
                 continue  # Unknown quality never suppresses a qualified candidate.
             root = lineage_roots.get(task_id, task_id)
-            # The same order as submission: grade, then Fitness, then Sharpe.
-            peak_key = (grades.index(snapshot.result.grade), snapshot.result.fitness,
-                        snapshot.result.sharpe)
+            # The same order as submission: grade, yearly stability, Fitness, then Sharpe.
+            peak_key = quality(snapshot)
             # Earlier finish wins ties, matching the standing order preference.
             tiebreak = (snapshot.task.finished_at or "", task_id)
             incumbent = peaks.get(root)
@@ -141,8 +146,8 @@ def select_submission_opportunities(
         def order(s):
             blocked = sum(other.task.task_id != s.task.task_id and after(other, s) != "passed"
                           for other in eligible)
-            grade, fitness, sharpe = quality(s)
-            return (-grade, -fitness, -sharpe, blocked, s.task.finished_at, s.task.task_id)
+            grade, stable_tier, fitness, sharpe = quality(s)
+            return (-grade, -stable_tier, -fitness, -sharpe, blocked, s.task.finished_at, s.task.task_id)
         chosen = min(eligible, key=order)
         result.append(chosen.task.task_id)
         # Related successors wait for this step to be confirmed. Incompatible
