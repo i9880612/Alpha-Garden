@@ -49,10 +49,74 @@ class CommandLineTests(unittest.TestCase):
                 with redirect_stdout(output):
                     self.assertEqual(run(["storage", *command, "--database", str(database)]), 0)
                 self.assertIn("PnL", output.getvalue())
-            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
-                run(["storage", "prune", "--database", str(database)])
-            self.assertEqual(error.exception.code, 2)
+            for invalid in (
+                ["prune"],
+                ["prune", "--dry-run", "--vacuum"],
+                ["prune", "--dry-run", "--apply"],
+            ):
+                with self.subTest(invalid=invalid), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                    run(["storage", *invalid, "--database", str(database)])
+                self.assertEqual(error.exception.code, 2)
             self.assertEqual(database.read_bytes(), before)
+
+    def test_storage_prune_apply_and_vacuum_commands_respect_lock(self):
+        from execution.backtests import (
+            apply_backtest_detail,
+            prepare_backtest_task,
+            record_backtest_yearly_stats,
+            record_submission_accepted,
+        )
+        from execution.process_lock import exclusive_run_process
+        from persistence.database import open_database, read_database
+        from persistence.pnl import PnlSeriesRecord, save_pnl_series
+        from persistence.schema import initialize_database_schema
+        from worldquant.backtests import BacktestCheck, BacktestDetail, BacktestYearlyStat
+
+        old = "2020-01-01T00:00:00+00:00"
+        with tempfile.TemporaryDirectory() as root:
+            database = Path(root) / "storage.sqlite3"
+            with open_database(database) as connection:
+                initialize_database_schema(connection)
+                for alpha in ("prune_a", "prune_b"):
+                    task = prepare_backtest_task(
+                        connection, account_scope="account", formula=f"rank({alpha})",
+                        settings={"delay": 1}, created_at=old,
+                    )
+                    record_submission_accepted(connection, task.task.task_id, remote_id=alpha, observed_at=old)
+                    apply_backtest_detail(connection, task.task.task_id, BacktestDetail(
+                        platform_alpha_id=alpha, sharpe=1.2, fitness=0.7, turnover=0.12, returns=0.08,
+                        drawdown=0.04, margin=0.001, book_size=20_000_000, pnl=100_000,
+                        checks=(BacktestCheck("LOW_FITNESS", "FAIL", None, None, None),), grade="GOOD",
+                    ), observed_at=old)
+                    record_backtest_yearly_stats(connection, task.task.task_id, (
+                        BacktestYearlyStat(2023, 100_000, 20_000_000, 0.12, 1.2, 0.08, 0.04, 0.001, 0.7, 100, 100, "IS"),
+                    ), observed_at=old)
+                    save_pnl_series(connection, PnlSeriesRecord(
+                        "account", alpha, old, (("2020-01-01", 1.0), ("2020-01-02", 2.0)), None,
+                    ))
+
+            with exclusive_run_process(database):
+                for command in (["prune", "--apply"], ["vacuum"]):
+                    err = io.StringIO()
+                    with redirect_stderr(err):
+                        self.assertEqual(run(["storage", *command, "--database", str(database)]), 1)
+                    self.assertIn("本地存储维护未完成", err.getvalue())
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(run(["storage", "prune", "--apply", "--vacuum", "--database", str(database)]), 0)
+            self.assertIn("已清理", output.getvalue())
+            self.assertIn("删除旧失败 PnL 曲线 2 条", output.getvalue())
+            self.assertIn("已执行 VACUUM", output.getvalue())
+
+            vacuum_output = io.StringIO()
+            with redirect_stdout(vacuum_output):
+                self.assertEqual(run(["storage", "vacuum", "--database", str(database)]), 0)
+            self.assertIn("已完成 VACUUM 整理", vacuum_output.getvalue())
+
+            with read_database(database) as connection:
+                self.assertEqual(connection.execute("SELECT COUNT(*) FROM platform_pnl_series").fetchone()[0], 0)
+                self.assertEqual(connection.execute("SELECT COUNT(*) FROM backtest_tasks").fetchone()[0], 2)
 
     def test_sc_mode_has_six_trial_limit_and_rejects_expanded_or_submission_modes(self):
         with patch("alpha_garden.cli.launch_automated_run", return_value=self._completion(status="completed")) as launch, redirect_stdout(io.StringIO()):

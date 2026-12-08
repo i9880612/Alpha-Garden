@@ -7,7 +7,9 @@ import pytest
 from execution.backtests import (
     apply_backtest_detail, prepare_backtest_task, record_backtest_yearly_stats, record_submission_accepted,
 )
-from execution.storage import inspect_storage, preview_pnl_prune
+from execution.process_lock import exclusive_run_process
+from execution.storage import inspect_storage, preview_pnl_prune, prune_pnl_series, vacuum_storage
+from generation.ideas import COMBO_TEMPLATE_ID
 from persistence.database import open_database, read_database
 from persistence.pnl import PnlSeriesRecord, save_pnl_series
 from persistence.schema import initialize_database_schema
@@ -27,14 +29,15 @@ def database(tmp_path):
     return path
 
 
-def curve(connection, alpha, *, account="account", observed=OLD, pending=False):
+def curve(connection, alpha, *, account="account", observed=OLD, pending=False, points=None):
+    series = (("2020-01-01", 1.0), ("2020-01-02", 2.0)) if points is None else points
     save_pnl_series(connection, PnlSeriesRecord(
-        account, alpha, observed, None if pending else (("2020-01-01", 1.0), ("2020-01-02", 2.0)),
+        account, alpha, observed, None if pending else series,
         "2026-10-01T00:00:00+00:00" if pending else None,
     ))
 
 
-def completed(connection, alpha, *, account="account", failed_check="LOW_FITNESS"):
+def completed(connection, alpha, *, account="account", failed_check="LOW_FITNESS", points=None):
     task = prepare_backtest_task(connection, account_scope=account, formula=f"rank({alpha})",
                                  settings={"delay": 1}, created_at=OLD)
     record_submission_accepted(connection, task.task.task_id, remote_id=alpha, observed_at=OLD)
@@ -47,7 +50,7 @@ def completed(connection, alpha, *, account="account", failed_check="LOW_FITNESS
     record_backtest_yearly_stats(connection, task.task.task_id, (
         BacktestYearlyStat(2023, 100_000, 20_000_000, 0.12, 1.5, 0.08, 0.04, 0.001, 0.8, 100, 100, "IS"),
     ), observed_at=OLD)
-    curve(connection, alpha, account=account)
+    curve(connection, alpha, account=account, points=points)
     return task.task.task_id
 
 
@@ -151,16 +154,124 @@ def test_preview_keeps_run_queue_archive_and_uncertain_submission_dependencies()
         case.doCleanups()
 
 
-@pytest.mark.parametrize("operation", [inspect_storage, preview_pnl_prune])
+@pytest.mark.parametrize("operation", [inspect_storage, preview_pnl_prune, prune_pnl_series, vacuum_storage])
 def test_missing_database_is_not_created(tmp_path, operation):
     path = tmp_path / "missing.sqlite3"
     with pytest.raises(sqlite3.OperationalError):
         operation(path)
     assert not path.exists()
+    assert not path.with_name(path.name + ".run.lock").exists()
 
 
 def test_preview_rejects_short_retention_and_naive_time(database):
-    with pytest.raises(ValueError, match="at_least_30"):
-        preview_pnl_prune(database, retention_days=29, observed_at=NOW)
-    with pytest.raises(ValueError, match="timezone_required"):
-        preview_pnl_prune(database, observed_at=NOW.replace(tzinfo=None))
+    for operation in (preview_pnl_prune, prune_pnl_series):
+        with pytest.raises(ValueError, match="at_least_30"):
+            operation(database, retention_days=29, observed_at=NOW)
+        with pytest.raises(ValueError, match="timezone_required"):
+            operation(database, observed_at=NOW.replace(tzinfo=None))
+
+
+def test_preview_and_prune_protect_usable_combo_companion_material(database):
+    with open_database(database) as connection:
+        usable = completed(connection, "usable_idea")
+        weak = completed(connection, "weak_idea")
+        concentrated = completed(connection, "concentrated_idea")
+        combo = completed(connection, "combo_idea")
+        connection.execute("INSERT INTO formula_ideas VALUES (?, 'reversal', 'price_action', '[\"close\"]', 'h')", (usable,))
+        connection.execute("INSERT INTO formula_ideas VALUES (?, 'reversal', 'price_action', '[\"open\"]', 'h')", (weak,))
+        connection.execute("INSERT INTO formula_ideas VALUES (?, 'reversal', 'price_action', '[\"low\"]', 'h')", (concentrated,))
+        connection.execute("INSERT INTO formula_ideas VALUES (?, ?, 'combo', '[\"close\",\"open\"]', 'h')", (combo, COMBO_TEMPLATE_ID))
+        connection.execute("UPDATE backtest_results SET sharpe = 0.9 WHERE task_id = ?", (usable,))
+        connection.execute("UPDATE backtest_results SET sharpe = 0.5 WHERE task_id = ?", (weak,))
+        connection.execute("UPDATE backtest_results SET sharpe = 1.2 WHERE task_id IN (?, ?)", (concentrated, combo))
+        connection.execute("UPDATE backtest_checks SET status = 'FAIL' WHERE task_id = ? AND check_name = 'CONCENTRATED_WEIGHT'", (concentrated,))
+
+    preview = preview_pnl_prune(database, observed_at=NOW)
+    assert preview.candidate_count == 3
+    assert dict(preview.retained_counts) == {"research_or_submission_dependency": 1}
+
+    result = prune_pnl_series(database, observed_at=NOW)
+    assert result.deleted_count == 3
+    assert dict(result.retained_counts) == {"research_or_submission_dependency": 1}
+    with read_database(database) as connection:
+        alphas = [row[0] for row in connection.execute("SELECT platform_alpha_id FROM platform_pnl_series ORDER BY 1")]
+        assert alphas == ["usable_idea"]
+        assert connection.execute("SELECT COUNT(*) FROM backtest_tasks").fetchone()[0] == 4
+        assert connection.execute("SELECT COUNT(*) FROM backtest_results").fetchone()[0] == 4
+        assert connection.execute("SELECT COUNT(*) FROM backtest_yearly_stats").fetchone()[0] == 4
+
+
+def test_prune_apply_deletes_only_eligible_pnl_rows_and_respects_lock(database):
+    with open_database(database) as connection:
+        completed(connection, "old_failure")
+        completed(connection, "sc_only", failed_check="SELF_CORRELATION")
+        completed(connection, "qualified", failed_check=None)
+        recent = completed(connection, "recent")
+        connection.execute("UPDATE backtest_tasks SET last_observed_at=? WHERE task_id=?", (NOW.isoformat(), recent))
+        curve(connection, "unlinked")
+        curve(connection, "pending", pending=True)
+        submitted_id = completed(connection, "submitted_ref")
+        assert submitted_id
+        submitted(connection, "submitted_ref")
+
+    with exclusive_run_process(database):
+        with pytest.raises(ValueError, match="已有命令正在使用此数据库"):
+            prune_pnl_series(database, observed_at=NOW)
+        with read_database(database) as connection:
+            assert connection.execute("SELECT COUNT(*) FROM platform_pnl_series").fetchone()[0] == 7
+
+    first = prune_pnl_series(database, observed_at=NOW)
+    assert first.deleted_count == 1
+    assert first.deleted_payload_bytes > 0
+    assert not first.vacuumed
+    assert dict(first.retained_counts) == {
+        "no_definite_rejection": 2,
+        "pending_evidence": 1,
+        "retention_window": 1,
+        "submitted_reference": 1,
+        "unlinked_evidence": 1,
+    }
+    with read_database(database) as connection:
+        alphas = {row[0] for row in connection.execute("SELECT platform_alpha_id FROM platform_pnl_series")}
+        assert alphas == {"sc_only", "qualified", "recent", "unlinked", "pending", "submitted_ref"}
+        assert connection.execute("SELECT COUNT(*) FROM backtest_tasks WHERE platform_alpha_id='old_failure'").fetchone()[0] == 1
+        assert connection.execute("SELECT COUNT(*) FROM backtest_results").fetchone()[0] == 5
+        assert connection.execute("SELECT COUNT(*) FROM backtest_checks").fetchone()[0] > 0
+        assert connection.execute("SELECT COUNT(*) FROM backtest_yearly_stats").fetchone()[0] == 5
+
+    second = prune_pnl_series(database, observed_at=NOW)
+    assert second.deleted_count == 0
+    assert second.deleted_payload_bytes == 0
+
+
+def test_prune_vacuum_and_standalone_vacuum_reclaim_disk_space(database):
+    large_points = tuple((f"2020-{(index // 28) + 1:02d}-{(index % 28) + 1:02d}", float(index)) for index in range(300))
+
+    def add_large_failures(prefix: str, count: int) -> None:
+        with open_database(database) as connection:
+            for index in range(count):
+                completed(connection, f"{prefix}_{index:02d}", points=large_points)
+
+    with open_database(database) as connection:
+        completed(connection, "keep_qualified", failed_check=None, points=large_points)
+
+    add_large_failures("batch1", 30)
+    pruned = prune_pnl_series(database, observed_at=NOW, vacuum=False)
+    assert pruned.deleted_count == 30
+    after_prune = inspect_storage(database)
+    assert after_prune.measurements.free_pages > 0
+
+    vacuumed = vacuum_storage(database)
+    assert vacuumed.free_pages_before > 0
+    assert vacuumed.free_pages_after == 0
+    assert vacuumed.database_bytes_after < vacuumed.database_bytes_before
+    assert vacuumed.wal_bytes_after == 0
+
+    add_large_failures("batch2", 30)
+    pruned_and_vacuumed = prune_pnl_series(database, observed_at=NOW, vacuum=True)
+    assert pruned_and_vacuumed.deleted_count == 30
+    assert pruned_and_vacuumed.vacuumed
+    assert pruned_and_vacuumed.database_bytes_after < pruned_and_vacuumed.database_bytes_before
+    after_combined = inspect_storage(database)
+    assert after_combined.measurements.free_pages == 0
+    assert after_combined.wal_file_bytes == 0

@@ -1,9 +1,12 @@
-"""Storage measurements and PnL dependency facts; no cleanup or platform reads."""
+"""Storage measurements, PnL dependency facts, and low-level maintenance; no scheduling or platform reads."""
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from pathlib import Path
+
+from persistence.database import DATABASE_LOCK_TIMEOUT_SECONDS
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,11 +52,16 @@ class PnlRetentionFacts:
     unknown_task_time: bool
 
 
-def iter_pnl_retention_facts(connection: sqlite3.Connection) -> Iterator[PnlRetentionFacts]:
+def iter_pnl_retention_facts(
+    connection: sqlite3.Connection,
+    *,
+    combo_template_id: str = "idea_combo",
+    companion_min_abs_sharpe: float = 0.7,
+) -> Iterator[PnlRetentionFacts]:
     """Stream metadata only, joining alpha identities within their account.
 
-    All lineage members and explicit research/submission dependencies are retained
-    for the first preview policy, including retired parents and failed descendants.
+    Lineage members, explicit research/submission dependencies, and usable combo
+    companion materials are retained, including retired parents and failed descendants.
     """
     rows = connection.execute("""
         WITH protected_tasks(task_id) AS (
@@ -68,6 +76,16 @@ def iter_pnl_retention_facts(connection: sqlite3.Connection) -> Iterator[PnlRete
             UNION SELECT task_id FROM submission_checks
             UNION SELECT b.task_id FROM automated_run_backtests b
                 JOIN automated_runs r USING(run_id) WHERE r.status != 'completed'
+            UNION SELECT i.task_id FROM formula_ideas i
+                JOIN backtest_results r USING(task_id)
+                WHERE i.template_id != ?
+                  AND abs(r.sharpe) >= ?
+                  AND NOT EXISTS (
+                      SELECT 1 FROM backtest_checks k
+                      WHERE k.task_id = i.task_id
+                        AND k.check_name = 'CONCENTRATED_WEIGHT'
+                        AND k.status = 'FAIL'
+                  )
         ), failed_tasks AS (
             SELECT DISTINCT task_id FROM backtest_checks
             WHERE status = 'FAIL' AND check_name != 'SELF_CORRELATION'
@@ -99,6 +117,42 @@ def iter_pnl_retention_facts(connection: sqlite3.Connection) -> Iterator[PnlRete
         LEFT JOIN recovery_references r USING(account_scope, platform_alpha_id)
         LEFT JOIN task_facts t USING(account_scope, platform_alpha_id)
         ORDER BY p.account_scope, p.platform_alpha_id
-    """)
+    """, (combo_template_id, companion_min_abs_sharpe))
     for row in rows:
         yield PnlRetentionFacts(*row)
+
+
+def delete_pnl_series_rows(
+    connection: sqlite3.Connection,
+    keys: Sequence[tuple[str, str]],
+) -> int:
+    """Delete only the requested platform_pnl_series keys within the active transaction."""
+    if not keys:
+        return 0
+    before = connection.total_changes
+    connection.executemany(
+        "DELETE FROM platform_pnl_series WHERE account_scope = ? AND platform_alpha_id = ?",
+        keys,
+    )
+    return connection.total_changes - before
+
+
+def vacuum_database_file(database_path: str | Path) -> None:
+    """Compact free pages and truncate WAL outside any explicit transaction."""
+    path = Path(database_path)
+    if not path.is_file():
+        raise sqlite3.OperationalError(f"unable to open database file: {path}")
+    connection = sqlite3.connect(
+        path.resolve().as_uri() + "?mode=rw",
+        uri=True,
+        timeout=DATABASE_LOCK_TIMEOUT_SECONDS,
+        isolation_level=None,
+    )
+    try:
+        connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute("VACUUM")
+        mode = connection.execute("PRAGMA journal_mode").fetchone()[0]
+        if str(mode).lower() == "wal":
+            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    finally:
+        connection.close()

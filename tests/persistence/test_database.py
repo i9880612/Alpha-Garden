@@ -11,18 +11,34 @@ SRC_ROOT = Path(__file__).resolve().parents[2] / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-from persistence.database import open_database
+from persistence.database import open_database, read_database
 
 
 class OpenDatabaseTests(unittest.TestCase):
+    def test_open_database_enables_wal_so_readers_do_not_block_writers(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "database.sqlite3"
+            with open_database(path) as connection:
+                self.assertEqual(connection.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+                self.assertEqual(connection.execute("PRAGMA synchronous").fetchone()[0], 1)
+                connection.execute("CREATE TABLE samples (value TEXT)")
+                connection.execute("INSERT INTO samples VALUES ('before')")
+            with read_database(path) as reader:
+                self.assertEqual(reader.execute("SELECT value FROM samples").fetchall()[0][0], "before")
+                with open_database(path) as connection:
+                    connection.execute("PRAGMA busy_timeout=50")
+                    connection.execute("INSERT INTO samples VALUES ('after')")
+                self.assertEqual([row[0] for row in reader.execute("SELECT value FROM samples").fetchall()], ["before"])
+            with read_database(path) as reader:
+                self.assertEqual([row[0] for row in reader.execute("SELECT value FROM samples").fetchall()], ["before", "after"])
+
     def test_read_transaction_longer_than_default_wait_does_not_abort_commit(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "database.sqlite3"
             with open_database(path) as connection:
                 connection.execute("CREATE TABLE samples (value TEXT)")
-            reader = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
-            reader.execute("BEGIN")
-            reader.execute("SELECT * FROM samples").fetchall()
+            writer = sqlite3.connect(path, isolation_level=None)
+            writer.execute("BEGIN IMMEDIATE")
 
             def write_once():
                 with open_database(path) as connection:
@@ -34,7 +50,8 @@ class OpenDatabaseTests(unittest.TestCase):
                     with self.assertRaises(TimeoutError):
                         future.result(timeout=6)
                 finally:
-                    reader.close()
+                    writer.execute("ROLLBACK")
+                    writer.close()
                 future.result(timeout=5)
             with open_database(path) as connection:
                 self.assertEqual(connection.execute("SELECT value FROM samples").fetchall()[0][0], "saved")
@@ -64,9 +81,8 @@ class OpenDatabaseTests(unittest.TestCase):
             path = Path(directory) / "database.sqlite3"
             with open_database(path) as connection:
                 connection.execute("CREATE TABLE samples (value TEXT)")
-            reader = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)
-            reader.execute("BEGIN")
-            reader.execute("SELECT * FROM samples").fetchall()
+            writer = sqlite3.connect(path, isolation_level=None)
+            writer.execute("BEGIN IMMEDIATE")
             executions = []
             try:
                 with self.assertRaises(sqlite3.OperationalError) as raised:
@@ -76,7 +92,8 @@ class OpenDatabaseTests(unittest.TestCase):
                         connection.execute("INSERT INTO samples VALUES ('discarded')")
                 self.assertEqual(raised.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
             finally:
-                reader.close()
+                writer.execute("ROLLBACK")
+                writer.close()
             with open_database(path) as connection:
                 self.assertEqual(connection.execute("SELECT count(*) FROM samples").fetchone()[0], 0)
             self.assertEqual(executions, ["executed"])

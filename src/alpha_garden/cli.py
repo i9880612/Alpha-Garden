@@ -21,7 +21,12 @@ from execution.submission_runner import (
 )
 from execution.submitted_formulas import export_submitted_formulas
 from execution.submitted_sync import sync_submitted_alphas
-from execution.storage import inspect_storage, preview_pnl_prune
+from execution.storage import (
+    inspect_storage,
+    preview_pnl_prune,
+    prune_pnl_series,
+    vacuum_storage,
+)
 from persistence.runs import AutomatedRunRecord
 from submission.formal import BELOW_TARGET_GRADES
 from worldquant.client import WorldQuantRequestError
@@ -36,15 +41,20 @@ def build_parser() -> argparse.ArgumentParser:
     feedback = commands.add_parser("research-status", help="只读查看本次运行的研究反馈、质量动作效果和冷启动/停滞观察。")
     feedback.add_argument("run_id")
     feedback.add_argument("--database", type=Path, default=Path("data/alpha_garden.sqlite3"))
-    storage = commands.add_parser("storage", help="只读查看本地容量或预览 PnL 保留策略，不访问平台。")
+    storage = commands.add_parser("storage", help="查看本地容量、清理旧失败公式的 PnL 缓存或执行 VACUUM 压缩，不访问平台。")
     storage_commands = storage.add_subparsers(dest="storage_command", required=True)
-    inspect = storage_commands.add_parser("inspect", help="查看数据库、空闲页、PnL 容量和增长估算。")
+    inspect = storage_commands.add_parser("inspect", help="只读查看数据库、WAL、空闲页、PnL 容量和增长估算。")
     inspect.add_argument("--database", type=Path, default=Path("data/alpha_garden.sqlite3"))
     inspect.add_argument("--daily-curves", type=int, default=1000, help="每日新增并采集的 PnL 曲线数，仅用于估算（默认 1000）。")
-    prune = storage_commands.add_parser("prune", help="预览旧失败公式的 PnL 清理候选；当前仅支持 --dry-run。")
+    prune = storage_commands.add_parser("prune", help="预览或实际清理旧失败公式的 PnL 曲线，不删除任务、结果与检查。")
     prune.add_argument("--database", type=Path, default=Path("data/alpha_garden.sqlite3"))
-    prune.add_argument("--dry-run", action="store_true", required=True, help="必须显式指定；不会删除或迁移数据。")
+    prune_mode = prune.add_mutually_exclusive_group(required=True)
+    prune_mode.add_argument("--dry-run", action="store_true", help="只读预览清理候选，不修改数据库。")
+    prune_mode.add_argument("--apply", action="store_true", help="显式执行清理（删除合格的旧失败 PnL 曲线）。")
     prune.add_argument("--retention-days", type=int, default=90, help="至少保留天数（默认 90，最少 30）。")
+    prune.add_argument("--vacuum", action="store_true", help="清理后立即执行 VACUUM 回收磁盘空间（仅可与 --apply 联用）。")
+    vacuum = storage_commands.add_parser("vacuum", help="压缩空闲页并截断 WAL，释放可回收磁盘空间。")
+    vacuum.add_argument("--database", type=Path, default=Path("data/alpha_garden.sqlite3"))
     sync = commands.add_parser("sync-submitted", help="全量读取已提交公式和 PnL，建立同账号 SC 基线；不导入种子。")
     sync.add_argument("--database", type=Path, default=Path("data/alpha_garden.sqlite3"))
     sync.add_argument("--env", type=Path, default=Path(".env"))
@@ -231,6 +241,8 @@ def run(argv: Sequence[str] | None = None) -> int:
         print("此统计只读；停滞观察不自动缩短冷启动预算或改写原运行计划。")
         return 0
     if arguments.command == "storage":
+        if arguments.storage_command == "prune" and arguments.vacuum and not arguments.apply:
+            parser.error("--vacuum 只能与 --apply 一起使用。")
         return _storage(arguments)
     if arguments.command == "sync-operators":
         from execution.catalog_sync import refresh_operator_catalog
@@ -339,14 +351,30 @@ def run(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
+_PNL_RETENTION_LABELS = {
+    "submitted_reference": "已提交参照（含隐藏和历史状态）",
+    "recovery_reference": "SC 恢复参照",
+    "research_or_submission_dependency": "谱系、伴侣、运行或提交依赖",
+    "pending_evidence": "PnL 待定",
+    "unlinked_evidence": "无法关联任务",
+    "no_definite_rejection": "未确认无研究依赖的失败结果",
+    "unknown_timestamp": "时间证据不完整",
+    "retention_window": "仍在保留期内",
+}
+
+
 def _storage(arguments: argparse.Namespace) -> int:
+    mib = 1024 ** 2
+    is_write = arguments.storage_command == "vacuum" or (
+        arguments.storage_command == "prune" and arguments.apply
+    )
+    action_label = "本地存储维护未完成" if is_write else "本地存储读取未完成"
     try:
         if arguments.storage_command == "inspect":
             if arguments.daily_curves < 0:
                 raise ValueError("daily_curves_must_be_non_negative")
             report = inspect_storage(arguments.database)
             measured = report.measurements
-            mib = 1024 ** 2
             print(f"数据库文件 {report.database_file_bytes / mib:.2f} MiB；WAL {report.wal_file_bytes / mib:.2f} MiB。")
             print(f"逻辑页容量 {measured.page_count * measured.page_size / mib:.2f} MiB；"
                   f"内部可复用空闲页 {measured.free_pages * measured.page_size / mib:.2f} MiB。")
@@ -364,25 +392,39 @@ def _storage(arguments: argparse.Namespace) -> int:
             else:
                 for name, size in measured.object_bytes[:10]:
                     print(f"  {name}: {size / mib:.2f} MiB")
+        elif arguments.storage_command == "vacuum":
+            report = vacuum_storage(arguments.database)
+            print(f"已完成 VACUUM 整理：数据库文件 {report.database_bytes_before / mib:.2f} MiB -> "
+                  f"{report.database_bytes_after / mib:.2f} MiB，"
+                  f"WAL {report.wal_bytes_before / mib:.2f} MiB -> {report.wal_bytes_after / mib:.2f} MiB，"
+                  f"空闲页 {report.free_pages_before} -> {report.free_pages_after}。")
+        elif arguments.apply:
+            report = prune_pnl_series(
+                arguments.database,
+                retention_days=arguments.retention_days,
+                vacuum=arguments.vacuum,
+            )
+            print(f"已清理：保留至少 {report.retention_days} 天；删除旧失败 PnL 曲线 {report.deleted_count} 条，"
+                  f"释放 PnL JSON {report.deleted_payload_bytes / mib:.2f} MiB（任务、结果与检查记录保留）。")
+            for reason, count in report.retained_counts:
+                print(f"  保留 {count} 条：{_PNL_RETENTION_LABELS[reason]}")
+            if report.vacuumed:
+                print(f"已执行 VACUUM，数据库文件 {report.database_bytes_before / mib:.2f} MiB -> "
+                      f"{report.database_bytes_after / mib:.2f} MiB。")
+            elif report.deleted_count:
+                print(f"数据库文件当前 {report.database_bytes_after / mib:.2f} MiB；"
+                      "可执行 alpha-garden storage vacuum 回收空闲页磁盘空间。")
+            else:
+                print(f"数据库文件当前 {report.database_bytes_after / mib:.2f} MiB；无需执行 VACUUM。")
         else:
             report = preview_pnl_prune(arguments.database, retention_days=arguments.retention_days)
-            labels = {
-                "submitted_reference": "已提交参照（含隐藏和历史状态）",
-                "recovery_reference": "SC 恢复参照",
-                "research_or_submission_dependency": "谱系、运行或提交依赖",
-                "pending_evidence": "PnL 待定",
-                "unlinked_evidence": "无法关联任务",
-                "no_definite_rejection": "未确认无研究依赖的失败结果",
-                "unknown_timestamp": "时间证据不完整",
-                "retention_window": "仍在保留期内",
-            }
             print(f"仅预览：保留至少 {report.retention_days} 天；清理候选 {report.candidate_count} 条，"
-                  f"对应 PnL JSON {report.candidate_payload_bytes / 1024 ** 2:.2f} MiB。")
+                  f"对应 PnL JSON {report.candidate_payload_bytes / mib:.2f} MiB。")
             for reason, count in report.retained_counts:
-                print(f"  保留 {count} 条：{labels[reason]}")
-            print("未删除、迁移或补采数据；候选 JSON 大小不等于磁盘可回收空间。正式清理与 VACUUM 尚未启用。")
+                print(f"  保留 {count} 条：{_PNL_RETENTION_LABELS[reason]}")
+            print("未删除、迁移或补采数据；候选 JSON 大小不等于磁盘可回收空间。确认无运行占用后可加 --apply 执行清理。")
     except (OSError, sqlite3.Error, ValueError) as exc:
-        print(f"本地存储读取未完成：{exc}", file=sys.stderr)
+        print(f"{action_label}：{exc}", file=sys.stderr)
         return 1
     return 0
 

@@ -314,25 +314,24 @@ class RealBacktestExecutionTests(unittest.TestCase):
             with self.subTest(lock_after_post=lock_after_post):
                 self.formula = "rank(open)" if lock_after_post else "rank(close)"
                 prepared = self._prepare()
-                reader = sqlite3.connect(self.database_path.as_uri() + "?mode=ro",
-                                         uri=True, check_same_thread=False)
+                blocker = sqlite3.connect(self.database_path, isolation_level=None,
+                                          check_same_thread=False)
                 locked = Event()
 
-                def hold_reader():
-                    reader.execute("BEGIN")
-                    reader.execute("SELECT * FROM backtest_tasks").fetchall()
+                def hold_blocker():
+                    blocker.execute("BEGIN IMMEDIATE")
                     locked.set()
 
                 def observe(request):
                     if lock_after_post and request.full_url.endswith("/simulations"):
-                        hold_reader()
+                        hold_blocker()
 
                 client, executor = self._authenticated_client(
                     self._response(201, {}, headers={"Location": f"/simulations/lock-test-{lock_after_post}"}),
                     observer=observe,
                 )
                 if not lock_after_post:
-                    hold_reader()
+                    hold_blocker()
                 with ThreadPoolExecutor(max_workers=1) as pool:
                     future = pool.submit(
                         advance_real_backtest, self.database_path, client,
@@ -346,7 +345,9 @@ class RealBacktestExecutionTests(unittest.TestCase):
                         posts = [r for r in executor.requests if r.full_url.endswith("/simulations")]
                         self.assertEqual(len(posts), int(lock_after_post))
                     finally:
-                        reader.close()
+                        if blocker.in_transaction:
+                            blocker.execute("ROLLBACK")
+                        blocker.close()
                     advanced = future.result(timeout=5)
                 self.assertEqual(advanced.action, "submitted")
                 with open_database(self.database_path) as connection:
@@ -366,22 +367,21 @@ class RealBacktestExecutionTests(unittest.TestCase):
             with self.subTest(lock_after_post=lock_after_post):
                 self.formula = "rank(open)" if lock_after_post else "rank(close)"
                 prepared = self._prepare()
-                reader = sqlite3.connect(self.database_path.as_uri() + "?mode=ro", uri=True)
+                blocker = sqlite3.connect(self.database_path, isolation_level=None)
 
-                def hold_reader():
-                    reader.execute("BEGIN")
-                    reader.execute("SELECT * FROM backtest_tasks").fetchall()
+                def hold_blocker():
+                    blocker.execute("BEGIN IMMEDIATE")
 
                 def observe(request):
                     if lock_after_post and request.full_url.endswith("/simulations"):
-                        hold_reader()
+                        hold_blocker()
 
                 client, executor = self._authenticated_client(
                     self._response(201, {}, headers={"Location": "/simulations/lock-test"}),
                     observer=observe,
                 )
                 if not lock_after_post:
-                    hold_reader()
+                    hold_blocker()
                 try:
                     with patch("execution.real_backtests.open_database", short_wait_database):
                         with self.assertRaises(sqlite3.OperationalError) as raised:
@@ -391,7 +391,9 @@ class RealBacktestExecutionTests(unittest.TestCase):
                             )
                     self.assertEqual(raised.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
                 finally:
-                    reader.close()
+                    if blocker.in_transaction:
+                        blocker.execute("ROLLBACK")
+                    blocker.close()
                 with open_database(self.database_path) as connection:
                     persisted = get_backtest_task(connection, prepared.task.task_id)
                 self.assertEqual(persisted.task.status, "submission_unknown" if lock_after_post else "created")

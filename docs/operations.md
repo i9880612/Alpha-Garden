@@ -21,7 +21,7 @@ All commands default to `data/alpha_garden.sqlite3`, `config/` and `.env`; overr
 | Submit | `alpha-garden submit [N]` / `alpha-garden submit <grade> [N]` | Yes |
 | Rebuild the submitted-formula list | `alpha-garden export-submitted` | No |
 | Research feedback | `alpha-garden research-status <run_id>` | No |
-| Storage usage / retention preview | `alpha-garden storage inspect` / `storage prune --dry-run` | No |
+| Storage usage / PnL pruning / VACUUM | `alpha-garden storage inspect` / `storage prune` / `storage vacuum` | No |
 | Web console | `alpha-garden web [--read-only]` | Depends on the action |
 
 ## Initialization and catalog sync
@@ -104,12 +104,16 @@ These only add tables or columns; historical tasks, budgets and results are unto
 ```bash
 alpha-garden storage inspect --daily-curves 1000
 alpha-garden storage prune --dry-run --retention-days 90
+alpha-garden storage prune --apply --retention-days 90 --vacuum
+alpha-garden storage vacuum
 ```
 
-- Both are read-only: no account file, no platform calls, no migrations.
+- `open_database` enables SQLite WAL mode (`PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`) so web and CLI readers do not block writer commits.
+- `inspect` and `prune --dry-run` are read-only: no account file, no platform calls, no migrations.
 - `inspect` breaks down the database file, WAL, free pages and PnL size, and estimates growth from the number of new curves per day.
-- `prune` is **preview only**: retention defaults to 90 days (minimum 30) and it lists only old curves with an explicit non-SC check failure and no protected dependency. Submitted references, lineages, seeds, unfinished runs and submission records are all protected.
-- Actual deletion, prune markers and a `VACUUM` maintenance command are not implemented yet.
+- `prune` requires either `--dry-run` or `--apply` (minimum retention 30 days, default 90). It selects only old curves with an explicit non-SC check failure and no protected dependency (`platform_submitted_alphas`, SC recovery references, lineages, seeds, usable single-template combo companion signals with `|Sharpe| >= 0.7`, unfinished runs, queue/archive/submission records).
+- `prune --apply` holds `exclusive_run_process`, re-evaluates candidates inside a `BEGIN IMMEDIATE` transaction, and deletes only matching `platform_pnl_series` rows (never deleting `backtest_tasks`, `backtest_results`, checks, or yearly stats). Passing `--vacuum` runs `VACUUM` + `PRAGMA wal_checkpoint(TRUNCATE)` right afterward.
+- `storage vacuum` holds `exclusive_run_process` and compacts free pages while truncating the WAL file without modifying table rows.
 
 ## Logs
 
