@@ -58,20 +58,21 @@ SQLite is the only mutable source of business facts; docs, logs, caches and memo
 
 | Fact | Tables |
 | --- | --- |
-| Platform fields, operators and sync identity | `platform_fields`, `platform_operators`, `platform_catalog_syncs` |
+| Platform fields, operators and sync identity | `platform_fields`, `platform_operators`, `platform_catalog_syncs`, `platform_field_download_pages` |
 | Standard windows and project generation semantics | `generation_windows`, `generation_operator_roles`, `generation_operator_outputs` |
-| Formula, actual settings, remote identity and task state | `backtest_tasks` |
+| Formula, actual settings, remote identity and task state | `backtest_tasks`, `backtest_platform_retries` |
 | Platform results and individual checks | `backtest_results`, `backtest_checks` |
 | Yearly statistics | `backtest_yearly_stats_captures`, `backtest_yearly_stats` |
 | Daily PnL curves | `platform_pnl_series` |
-| Parent–child links, seed roots | `backtest_mutations`, `signal_seeds` |
+| Parent–child links, SC bindings, seed roots and quality tracking | `backtest_mutations`, `backtest_mutation_references`, `signal_seeds`, `quality_research_tasks` |
+| Idea template records and run template share | `formula_ideas`, `automated_run_idea_policies` |
 | Qualified archive candidates | `qualified_alpha_archive` |
 | Run limits, authorization and state | `automated_runs`, `automated_run_allocations` |
 | Task-to-run and cycle membership, cycle settlement | `automated_run_backtests`, `automated_cycle_settlements` |
 | Queue check records (local or platform) | `submission_checks` |
 | Submission queue | `submission_queue` |
 | Formal submission and reconciliation state | `formal_submission_attempts` |
-| Confirmed submitted platform objects | `platform_submitted_alphas` |
+| Confirmed submitted platform objects and sync baseline | `platform_submitted_alphas`, `platform_submitted_alpha_syncs` |
 
 Generation pools, unselected formulas, active branches, targets, remaining parent budgets and action preferences are all recomputed from these facts and never stored as copies.
 

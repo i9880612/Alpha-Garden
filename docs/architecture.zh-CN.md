@@ -58,20 +58,21 @@ SQLite 是唯一可修改的业务事实来源；文档、日志、缓存和内�
 
 | 事实 | 表 |
 | --- | --- |
-| 平台字段、算子及同步身份 | `platform_fields`、`platform_operators`、`platform_catalog_syncs` |
+| 平台字段、算子、同步身份与分页暂存 | `platform_fields`、`platform_operators`、`platform_catalog_syncs`、`platform_field_download_pages` |
 | 标准窗口和项目生成语义 | `generation_windows`、`generation_operator_roles`、`generation_operator_outputs` |
-| 公式、实际设置、远端身份与任务状态 | `backtest_tasks` |
+| 公式、实际设置、远端身份、任务状态与平台重试 | `backtest_tasks`、`backtest_platform_retries` |
 | 平台结果与逐项检查 | `backtest_results`、`backtest_checks` |
 | 年度统计 | `backtest_yearly_stats_captures`、`backtest_yearly_stats` |
 | 每日 PnL 曲线 | `platform_pnl_series` |
-| 父子关系、种子根 | `backtest_mutations`、`signal_seeds` |
+| 父子关系、SC 冲突绑定、种子根与质量研究记录 | `backtest_mutations`、`backtest_mutation_references`、`signal_seeds`、`quality_research_tasks` |
+| 想法模板记录与运行模板占比 | `formula_ideas`、`automated_run_idea_policies` |
 | 合格归档候选 | `qualified_alpha_archive` |
 | 运行边界、授权与状态 | `automated_runs`、`automated_run_allocations` |
 | 任务所属运行与轮次、轮次结算 | `automated_run_backtests`、`automated_cycle_settlements` |
 | 入队检查记录（本地或平台） | `submission_checks` |
 | 待提交队列 | `submission_queue` |
 | 正式提交与对账状态 | `formal_submission_attempts` |
-| 已确认提交的平台对象 | `platform_submitted_alphas` |
+| 已确认提交的平台对象与同步基线状态 | `platform_submitted_alphas`、`platform_submitted_alpha_syncs` |
 
 生成池、未入选公式、活动分支、目标、父代剩余额度和动作偏好都从上述事实重算，不另存副本。
 

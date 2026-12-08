@@ -89,6 +89,9 @@ Run commands **never migrate** the database automatically. With explicit approva
 3. `add_sc_research_plan_storage`
 4. `add_submitted_sync_storage` (or leave the transaction and let `sync-submitted` create it)
 5. `add_quality_research_storage`
+6. `add_formula_idea_storage`
+7. `add_platform_retry_storage`
+8. `add_catalog_download_storage` (or leave the transaction and run `alpha-garden init --upgrade-catalog-storage`)
 
 These only add tables or columns; historical tasks, budgets and results are untouched. A new empty database just needs `init`.
 

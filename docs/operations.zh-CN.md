@@ -87,8 +87,11 @@
 1. `add_optimization_submission_source`（仍使用较早的提交来源约束时）
 2. `add_mutation_reference_storage`
 3. `add_sc_research_plan_storage`
-4. `add_submitted_sync_storage`（也可以退出事务后直接执行 `sync-submitted` 新建）
+4. `add_submitted_sync_storage`（或退出事务后直接执行 `sync-submitted` 新建）
 5. `add_quality_research_storage`
+6. `add_formula_idea_storage`
+7. `add_platform_retry_storage`
+8. `add_catalog_download_storage`（或退出事务后执行 `alpha-garden init --upgrade-catalog-storage`）
 
 这些升级只新增表或列，不修改历史任务、额度和结果。新的空数据库直接执行 `init`。
 
