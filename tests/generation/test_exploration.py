@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import inspect
-import re
 import sys
 import unittest
 from collections import Counter
@@ -24,7 +23,7 @@ from generation.exploration import (
     ExplorationResult,
     explore_formula,
 )
-from generation.formula import Call, CallArgument, Literal, Name, analyze_formula
+from generation.formula import Binary, Call, Literal, Name, analyze_formula
 from generation.formula import render_formula
 from generation.structure_builder import build_structure_expression
 from generation.unit_validation import is_proven_dimensionless
@@ -169,6 +168,16 @@ class FormulaExplorationTests(unittest.TestCase):
                     "Time Series",
                     (("step", "int"),),
                 ),
+                self._operator(
+                    "ts_count_nans",
+                    "Time Series",
+                    (("x", "expr"), ("d", "window")),
+                ),
+                self._operator(
+                    "days_from_last_change",
+                    "Time Series",
+                    (("x", "expr"),),
+                ),
                 self._operator("vec_avg", "Vector", (("x", "expr"),)),
                 self._operator("vec_sum", "Vector", (("x", "expr"),)),
             ),
@@ -227,13 +236,41 @@ class FormulaExplorationTests(unittest.TestCase):
                 <= {"rank", "ts_mean"}
             )
 
-    def test_condition_thresholds_do_not_use_negative_boundaries(self) -> None:
-        pattern = re.compile(r"(?:>=|<=|==|!=|>|<)-")
+    def test_shallow_probe_excludes_conditional_bucket_and_step_trees(self) -> None:
+        excluded = frozenset({
+            "if_else", "trade_when", "greater", "not", "bucket", "densify",
+            "ts_step", "ts_count_nans", "days_from_last_change",
+        })
+        generated = 0
 
-        for seed in range(100):
+        def visit(expression) -> None:
+            self.assertNotIsInstance(expression, Binary)
+            if isinstance(expression, Call):
+                self.assertNotIn(expression.operator, excluded)
+                definition = self.catalog.operator(expression.operator)
+                assert definition is not None
+                for parameter, argument in zip(definition.parameters, expression.arguments):
+                    if parameter.kind == "group":
+                        self.assertIsInstance(argument.value, Name)
+                        assert isinstance(argument.value, Name)
+                        self.assertIn(argument.value.value, {"sector", "industry"})
+                for argument in expression.arguments:
+                    visit(argument.value)
+                return
+            for child_name in ("left", "right", "operand"):
+                child = getattr(expression, child_name, None)
+                if child is not None:
+                    visit(child)
+
+        for seed in range(200):
             outcome = self._generate(seed)
-            if isinstance(outcome, ExplorationResult):
-                self.assertIsNone(pattern.search(render_formula(outcome.expression)))
+            if not isinstance(outcome, ExplorationResult):
+                continue
+            generated += 1
+            self.assertLessEqual(analyze_formula(outcome.expression).depth, 8)
+            visit(outcome.expression)
+
+        self.assertGreater(generated, 180)
 
     def test_kth_element_uses_supported_explicit_parameters(self) -> None:
         calls = self._generated_calls("kth_element")
@@ -245,16 +282,6 @@ class FormulaExplorationTests(unittest.TestCase):
                 (None, None, "k", "ignore"),
             )
             self.assertEqual(call.arguments[3].value, Literal('"NaN"', "string"))
-
-    def test_ts_step_uses_official_fixed_argument(self) -> None:
-        calls = self._generated_calls("ts_step")
-
-        self.assertGreater(len(calls), 0)
-        for call in calls:
-            self.assertEqual(
-                call.arguments,
-                (CallArgument(Literal("1", "integer")),),
-            )
 
     def test_ts_backfill_uses_explicit_lookback_window(self) -> None:
         calls = self._generated_calls("ts_backfill")
@@ -268,20 +295,6 @@ class FormulaExplorationTests(unittest.TestCase):
                 int(call.arguments[1].value.value),
                 self.catalog.window_values(),
             )
-
-    def test_bucket_uses_ranked_input_and_explicit_range(self) -> None:
-        calls = self._generated_calls("bucket")
-
-        self.assertGreater(len(calls), 0)
-        for call in calls:
-            self.assertEqual(len(call.arguments), 2)
-            self.assertEqual(call.arguments[1].name, "range")
-            self.assertEqual(
-                call.arguments[1].value,
-                Literal('"0,1,0.1"', "string"),
-            )
-            self.assertIsInstance(call.arguments[0].value, Call)
-            self.assertEqual(call.arguments[0].value.operator, "rank")
 
     def test_platform_unitless_inputs_are_normalized_before_generation(self) -> None:
         for operator_name, input_index in (

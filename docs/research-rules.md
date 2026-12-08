@@ -17,7 +17,7 @@ Both modes share the same attempt budgets; switching modes resets nothing.
 
 ## 2. Exploration: idea templates
 
-- By default 90% of exploration slots (`ideaPercent`) come from **idea templates**; random exploration fills the rest.
+- By default 90% of exploration slots (`ideaPercent`) come from **idea templates**; random exploration fills the rest with shallow 1–2 layer signal probes (no deep conditional, logical, bucket, step, or data-availability count trees).
 - There are 27 templates in 7 families: price action, valuation, quality, growth & financing, analyst, alternative data and **linked companies**.
   - Price action covers reversal, momentum, deviation from moving averages, price–volume divergence, overnight gaps, intraday returns, close vs. VWAP, daily range, share turnover, recent highs and more.
   - Linked companies covers the momentum and gaps of related companies.

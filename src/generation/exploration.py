@@ -16,6 +16,9 @@ from generation.unit_validation import find_coarse_unit_issues
 from generation.validation import ValidationIssue, validate_formula
 
 
+EXPLORATION_MAX_DEPTH = 3
+
+
 @dataclass(frozen=True, slots=True)
 class ExplorationResult:
     expression: Expression
@@ -64,7 +67,7 @@ def explore_formula(
         seed=seed,
         fields=fields,
         groups=groups,
-        max_depth=max(2, FORMULA_MAX_DEPTH // 2),
+        max_depth=min(EXPLORATION_MAX_DEPTH, FORMULA_MAX_DEPTH),
         operator_candidates=operator_candidates,
     )
     if expression is None:

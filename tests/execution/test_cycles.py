@@ -501,6 +501,13 @@ class AutomatedCyclePlanningTests(unittest.TestCase):
             self.assertEqual(connection.execute("SELECT COUNT(*) FROM backtest_tasks").fetchone()[0], 0)
 
     def test_default_sized_cold_start_freezes_one_hundred_unique_tasks_from_five_hundred(self):
+        self._replace_catalog(
+            fields=("close", "open", "high", "low", "vwap", "returns", "volume", "adv20"),
+            cross_sectional=("rank", "zscore"),
+            time_series=("ts_rank", "ts_zscore"),
+            pairwise=("add", "subtract"),
+            windows=(5, 22, 66, 120, 250),
+        )
         run_id = self._start_run(generation_count=500, backtest_count=100, max_cycles=1, max_backtests=100)
         plan = plan_automated_cycle(self.database_path, run_id=run_id, created_at="2026-08-30T00:04:00+08:00")
         self.assertEqual(len(plan.backtests), 100)
