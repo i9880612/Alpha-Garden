@@ -82,14 +82,14 @@ Explore (idea templates + random) → qualified formulas become seeds → mutati
 → focused optimization → local queue checks → submit best grade first (platform re-check before submitting)
 ```
 
-- **Exploration**: most exploration slots come from 27 idea templates in 7 families; the rest are random.
+- **Exploration**: most exploration slots come from 27 idea templates in 7 families; the rest are 1–2 layer shallow random probes.
 - **Seeds and lineages**: independent qualified formulas become seeds and are researched along their lineage. Each formula has up to 20 mutation attempts; each root lineage has up to 80 quality-research backtests.
 - **Mutation and diagnosis**: the parent's weak spot (turnover, returns, Sharpe) picks which mutations to try first.
-- **Combo enhancement**: a qualified parent is combined with a low-correlation companion signal at the Sharpe-optimal weight.
-- **SC control**: seed admission, companion choice, queue checks and submissions all compare locally with the platform rule (correlation ≥0.7 fails unless Sharpe is at least 10% higher).
-- **Submission**: ordered by grade → Fitness → Sharpe; only the peak formula of each lineage is submitted.
+- **Combo enhancement**: a qualified parent is combined with a low-correlation companion from a different signal source (`<= 4` total terms), filtered for half-period and yearly robustness with variance-shrunk weights.
+- **SC control & PnL**: seed admission, companion choice, queue checks and submissions compare locally with the platform rule (correlation ≥0.7 fails unless Sharpe is at least 10% higher); PnL persists only for the 5 research-consuming categories while unstored curves load live in formula details.
+- **Submission**: ordered by grade → yearly robustness → Fitness → Sharpe; only the peak formula of each lineage is submitted.
 
-Full details: [Research rules](docs/research-rules.md).
+Full details: [Research rules (Chinese)](docs/research-rules.zh-CN.md).
 
 ## Commands
 
@@ -103,10 +103,10 @@ Full details: [Research rules](docs/research-rules.md).
 | Sync submitted alphas and PnL | `alpha-garden sync-submitted` |
 | Refresh operators only | `alpha-garden sync-operators` |
 | Research feedback for a run | `alpha-garden research-status <run_id>` |
-| Local storage usage | `alpha-garden storage inspect` |
+| Local storage usage & prune preview | `alpha-garden storage inspect` / `storage prune --dry-run` |
 | Open the console | `alpha-garden web` |
 
-SC-directed research, database upgrades, rate limits and the storage retention preview are covered in the [Operations guide](docs/operations.md).
+SC-directed research, rate limits, storage pruning and maintenance are covered in the [Operations guide (Chinese)](docs/operations.zh-CN.md).
 
 ## Development
 
@@ -128,10 +128,12 @@ pnpm --dir webui dev           # terminal 2, then open http://127.0.0.1:5173
 
 ## More docs
 
-- [Research rules](docs/research-rules.md): exploration, seeds, mutations, combo enhancement, SC control and submission order.
-- [Operations guide](docs/operations.md): catalog sync, runs and recovery, SC-directed research, database upgrades, rate limits and storage.
-- [Architecture](docs/architecture.md): module responsibilities, main flow and data ownership.
-- [Frontend development](webui/README.md)
+Detailed documentation is maintained in Simplified Chinese:
+
+- [Research rules (Chinese)](docs/research-rules.zh-CN.md): research flow, combo anti-overfitting, SC control, submission order and thresholds.
+- [Operations guide (Chinese)](docs/operations.zh-CN.md): setup, runs and recovery, submissions, storage pruning, rate limits and maintenance.
+- [Architecture (Chinese)](docs/architecture.zh-CN.md): module layers, single-cycle flow and data boundaries.
+- [Frontend console (Chinese)](webui/README.md): web UI startup, navigation and development.
 
 ## License
 
