@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from execution.seeds import signal_seed_evidence_task_ids, synchronize_signal_seeds
-from execution.pnl import capture_pnl_series
+from execution.pnl import capture_pnl_series, pnl_required_task_ids
 from generation.direction import DIRECTION_REVERSAL
 from learning.seeds import assess_signal_seed
 from persistence.backtests import list_backtest_mutations, list_completed_backtests
@@ -35,10 +35,21 @@ def capture_next_seed_series(
                                         + [s.task.platform_alpha_id for s in completed if s.task.platform_alpha_id]))
         existing = {alpha for alpha, (captured, retry_at) in states.items()
                     if captured or (retry_at is not None and datetime.fromisoformat(retry_at) > now)}
-        # Every completed result needs a curve, including failed-quality signals.
-        # Eligibility decides research admission, never whether to collect evidence.
+        # Only capture/backfill PnL for results that actually feed SC checks, seed
+        # frontiers, combo companions, or recent cure learning.
         submitted_ids = {r.platform_alpha_id for r in references}
-        checked = tuple(s for s in completed if s.task.platform_alpha_id not in submitted_ids)
+        checked_pool = tuple(s for s in completed if s.task.platform_alpha_id not in submitted_ids)
+        required_task_ids = pnl_required_task_ids(
+            connection,
+            checked_pool,
+            observed_at=now,
+            candidate_task_ids=None if candidate_task_ids is None else frozenset(candidate_task_ids),
+            submitted_alpha_ids=frozenset(submitted_ids),
+        )
+        checked = tuple(
+            s for s in checked_pool
+            if s.task.platform_alpha_id and s.task.task_id in required_task_ids
+        )
         required = tuple(dict.fromkeys((
             *(r.platform_alpha_id for r in references),
             *(s.task.platform_alpha_id for s in checked),

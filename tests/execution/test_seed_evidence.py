@@ -8,7 +8,9 @@ from execution.backtests import (
 )
 from execution.seed_evidence import capture_next_seed_series
 from execution.seeds import load_signal_frontiers, synchronize_signal_seeds
+from persistence.backtests import BacktestMutationRecord, create_backtest_mutation
 from persistence.database import open_database
+from persistence.formula_ideas import FormulaIdeaRecord, initialize_formula_idea_schema, record_formula_idea
 from persistence.pnl import list_pnl_series, save_pnl_series
 from persistence.seeds import list_signal_seeds
 from persistence.submissions import PlatformSubmittedAlphaRecord, record_platform_submitted_alphas
@@ -113,38 +115,83 @@ def test_account_errors_escape_without_recording_an_object_retry(pending_seed, s
         assert list_pnl_series(connection) == ()
 
 
-def checked_result(connection, identity, *, failed_check=None):
-    task = prepare_backtest_task(connection, account_scope="group-account", formula=f"ts_mean(close,{identity})",
-                                 settings={"delay": 1}, created_at=f"2026-09-01T00:0{identity}:00+00:00")
+def checked_result(
+    connection,
+    identity,
+    *,
+    failed_check=None,
+    failed_checks=None,
+    sharpe=1.5,
+    fitness=1.2,
+    returns=0.08,
+    finished=None,
+    formula=None,
+):
+    minute = int(identity) if str(identity).isdigit() else 0
+    if finished is None:
+        created_at = f"2026-09-01T00:{minute:02d}:00+00:00"
+        accepted_at = f"2026-09-01T00:{minute:02d}:10+00:00"
+        observed_at = f"2026-09-01T00:{minute:02d}:20+00:00"
+    else:
+        created_at = accepted_at = observed_at = finished
+    failed = set(failed_checks) if failed_checks is not None else ({failed_check} if failed_check else set())
+    task = prepare_backtest_task(connection, account_scope="group-account", formula=formula or f"ts_mean(close,{identity})",
+                                 settings={"delay": 1}, created_at=created_at)
     record_submission_accepted(connection, task.task.task_id, remote_id=f"simulation_{identity}",
-                               observed_at=f"2026-09-01T00:0{identity}:10+00:00")
-    finished = f"2026-09-01T00:0{identity}:20+00:00"
+                               observed_at=accepted_at)
     checks = tuple(BacktestCheck(name, "PENDING" if name == "SELF_CORRELATION" else
-                                 "FAIL" if name == failed_check else "PASS", None, None, None)
+                                 "FAIL" if name in failed else "PASS", None, None, None)
                    for name in sorted(STANDARD_REGULAR_CHECK_NAMES))
     apply_backtest_detail(connection, task.task.task_id, BacktestDetail(
-        platform_alpha_id=f"alpha_{identity}", sharpe=1.5, fitness=1.2, turnover=0.12, returns=0.08,
+        platform_alpha_id=f"alpha_{identity}", sharpe=sharpe, fitness=fitness, turnover=0.12, returns=returns,
         drawdown=0.04, margin=0.001, book_size=20_000_000, pnl=100_000, checks=checks, grade="GOOD",
-    ), observed_at=finished)
+    ), observed_at=observed_at)
     return record_backtest_yearly_stats(connection, task.task.task_id, (
-        BacktestYearlyStat(2023, 100_000, 20_000_000, 0.12, 1.5, 0.08, 0.04, 0.001, 1.2, 100, 100, "IS"),
-    ), observed_at=finished)
+        BacktestYearlyStat(2023, 100_000, 20_000_000, 0.12, sharpe, returns, 0.04, 0.001, fitness, 100, 100, "IS"),
+    ), observed_at=observed_at)
 
 
 def test_every_completed_result_collects_pnl_including_failed_quality(pending_seed):
     case, root = pending_seed
     with open_database(case.database_path) as connection:
+        initialize_formula_idea_schema(connection)
         eligible = checked_result(connection, "7")
-        failed = checked_result(connection, "8", failed_check="LOW_FITNESS")
+        seed_failed = checked_result(connection, "8", failed_check="LOW_FITNESS")
+        companion = checked_result(
+            connection, "9", failed_checks={"LOW_SHARPE", "LOW_FITNESS"}, sharpe=0.8, fitness=0.5,
+        )
+        record_formula_idea(connection, FormulaIdeaRecord(
+            companion.task.task_id, "reversal", "price_action", ("close",), "h",
+        ))
+        cured_child = checked_result(
+            connection, "10", failed_checks={"LOW_SHARPE", "LOW_FITNESS"}, sharpe=0.95, fitness=0.7, returns=0.09,
+        )
+        create_backtest_mutation(connection, BacktestMutationRecord(
+            cured_child.task.task_id, companion.task.task_id, "field_swap", "formula",
+            companion.task.formula, cured_child.task.formula,
+        ))
+        checked_result(
+            connection, "11", failed_checks={"LOW_SHARPE", "LOW_FITNESS"}, sharpe=0.4, fitness=0.2,
+        )
+        checked_result(
+            connection, "12", failed_check="LOW_FITNESS", sharpe=1.5, fitness=1.2,
+            finished="2026-07-01T00:00:00+00:00",
+        )
     client = Mock()
     client.fetch_pnl.side_effect = lambda *, platform_alpha_id: PnlObservation(
         series(platform_alpha_id, [math.sin(i) for i in range(300)]).points)
     results = [capture_next_seed_series(case.database_path, client, account_scope="group-account",
                                         observed_at="2026-09-09T00:00:00+00:00", candidate_task_ids=())
-               for _ in range(5)]
-    assert results == [0.0, 0.0, 0.0, 0.0, None]
+               for _ in range(7)]
+    assert results == [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None]
     assert [call.kwargs["platform_alpha_id"] for call in client.fetch_pnl.call_args_list] == [
-        "reference", root.task.platform_alpha_id, eligible.task.platform_alpha_id, failed.task.platform_alpha_id]
+        "reference",
+        root.task.platform_alpha_id,
+        eligible.task.platform_alpha_id,
+        seed_failed.task.platform_alpha_id,
+        companion.task.platform_alpha_id,
+        cured_child.task.platform_alpha_id,
+    ]
     client.fetch_formal_submission_check.assert_not_called()
     client.submit_formal_alpha.assert_not_called()
 

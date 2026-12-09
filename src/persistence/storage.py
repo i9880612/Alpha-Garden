@@ -1,6 +1,7 @@
 """Storage measurements, PnL dependency facts, and low-level maintenance; no scheduling or platform reads."""
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -57,17 +58,21 @@ def iter_pnl_retention_facts(
     *,
     combo_template_id: str = "idea_combo",
     companion_min_abs_sharpe: float = 0.7,
+    active_frontier_task_ids: Sequence[str] = (),
 ) -> Iterator[PnlRetentionFacts]:
     """Stream metadata only, joining alpha identities within their account.
 
-    Lineage members, explicit research/submission dependencies, and usable combo
-    companion materials are retained, including retired parents and failed descendants.
+    Seed roots, active frontiers, SC recovery references, explicit submission
+    dependencies, and usable combo companion materials are retained; eliminated
+    old failed mutation children outside active frontiers are prunable.
     """
     rows = connection.execute("""
         WITH protected_tasks(task_id) AS (
             SELECT root_task_id FROM signal_seeds
-            UNION SELECT parent_task_id FROM backtest_mutations
-            UNION SELECT child_task_id FROM backtest_mutations
+            UNION SELECT value FROM json_each(?)
+            UNION SELECT child_task_id FROM backtest_mutation_references
+            UNION SELECT m.parent_task_id FROM backtest_mutation_references r
+                JOIN backtest_mutations m ON m.child_task_id = r.child_task_id
             UNION SELECT task_id FROM qualified_alpha_archive
             UNION SELECT task_id FROM submission_queue
             UNION SELECT family_root_task_id FROM submission_queue
@@ -117,7 +122,11 @@ def iter_pnl_retention_facts(
         LEFT JOIN recovery_references r USING(account_scope, platform_alpha_id)
         LEFT JOIN task_facts t USING(account_scope, platform_alpha_id)
         ORDER BY p.account_scope, p.platform_alpha_id
-    """, (combo_template_id, companion_min_abs_sharpe))
+    """, (
+        json.dumps(sorted(set(active_frontier_task_ids))),
+        combo_template_id,
+        companion_min_abs_sharpe,
+    ))
     for row in rows:
         yield PnlRetentionFacts(*row)
 

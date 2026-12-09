@@ -111,10 +111,17 @@ def test_optimization_batch_collects_its_own_curves_including_failed_quality(res
         for index, item in enumerate(plan.backtests):
             record_submission_accepted(connection, item.task.task_id,
                 remote_id="sim-" + item.task.task_id, observed_at="2026-09-01T00:01:00+00:00")
-            candidates.append(complete_candidate(connection, item, qualified=index == 0))
+            item_result = complete_candidate(connection, item, qualified=index == 0)
+            if index == 1:
+                connection.execute(
+                    "UPDATE backtest_results SET sharpe=0.4, fitness=0.3, returns=0.005 WHERE task_id=?",
+                    (item.task.task_id,),
+                )
+                item_result = get_backtest_task(connection, item.task.task_id)
+            candidates.append(item_result)
         # The older qualified parent is deliberately uncaptured too.
         connection.execute("DELETE FROM platform_pnl_series")
-        expected = {s.task.platform_alpha_id for s in candidates} | {
+        expected = {candidates[0].task.platform_alpha_id} | {
             r.platform_alpha_id for r in list_platform_submitted_alphas(connection,
                                                                        account_scope="group-account")}
     client = Mock()

@@ -95,7 +95,7 @@ zscore(parent) + w * zscore(companion)
 - Missing curves, too little overlap or missing Sharpe leave the result **pending**, never passed.
 
 **PnL collection**:
-- Each saved result gets its daily PnL curve collected for the comparisons above.
+- Daily PnL curves are fetched and stored only when needed by research decisions: submitted alphas, results passing every non-SC check, seed-eligible roots / direction reversals / active frontiers / SC-recovery references, usable single-template combo companions (`|Sharpe| ≥0.7`, no `CONCENTRATED_WEIGHT` failure), and recent mutation children that cure their parent's weak spot (backfilled on demand if a child later enters SC recovery or promotes to the frontier). Ordinary low-quality or uncured failures skip PnL storage and can still be viewed live in the web drawer without writing to the database.
 - At least 2 seconds pass between collections; on HTTP 429 the whole run backs off, waiting at least 60 seconds when there is no `Retry-After`.
 
 **Near-duplicate convergence**:

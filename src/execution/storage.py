@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from execution.pnl import active_frontier_task_ids
 from execution.process_lock import exclusive_run_process
 from generation.combo_enhancement import MIN_COMPANION_ABS_SHARPE
 from generation.ideas import COMBO_TEMPLATE_ID
@@ -119,10 +120,12 @@ def _partition_pnl_retention(
     retained = Counter()
     candidates: list[tuple[str, str]] = []
     payload_bytes = 0
+    frontier_ids = sorted(active_frontier_task_ids(connection))
     for facts in iter_pnl_retention_facts(
         connection,
         combo_template_id=COMBO_TEMPLATE_ID,
         companion_min_abs_sharpe=MIN_COMPANION_ABS_SHARPE,
+        active_frontier_task_ids=frontier_ids,
     ):
         reason = _retention_reason(facts, cutoff)
         if reason is not None:

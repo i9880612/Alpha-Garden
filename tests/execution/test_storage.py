@@ -275,3 +275,31 @@ def test_prune_vacuum_and_standalone_vacuum_reclaim_disk_space(database):
     after_combined = inspect_storage(database)
     assert after_combined.measurements.free_pages == 0
     assert after_combined.wal_file_bytes == 0
+
+
+def test_preview_and_prune_release_eliminated_failed_mutation_children_but_keep_active_frontier(database):
+    with open_database(database) as connection:
+        root = completed(connection, "frontier_root")
+        connection.execute("UPDATE backtest_tasks SET submission_started_at=? WHERE task_id=?", (OLD, root))
+        connection.execute("INSERT INTO signal_seeds VALUES (?, ?)", (root, OLD))
+
+        active_branch = completed(connection, "active_frontier_branch")
+        connection.execute("UPDATE backtest_tasks SET submission_started_at=? WHERE task_id=?", (OLD, active_branch))
+        connection.execute("UPDATE backtest_results SET sharpe=1.6, fitness=1.1 WHERE task_id=?", (active_branch,))
+        connection.execute("INSERT INTO backtest_mutations VALUES (?, ?, 'field_swap', 'formula', 'a', 'b')", (active_branch, root))
+
+        eliminated = completed(connection, "eliminated_child")
+        connection.execute("UPDATE backtest_tasks SET submission_started_at=? WHERE task_id=?", (OLD, eliminated))
+        connection.execute("UPDATE backtest_results SET sharpe=0.3, fitness=0.2 WHERE task_id=?", (eliminated,))
+        connection.execute("INSERT INTO backtest_mutations VALUES (?, ?, 'field_swap', 'formula', 'b', 'c')", (eliminated, active_branch))
+
+    preview = preview_pnl_prune(database, observed_at=NOW)
+    assert preview.candidate_count == 1
+    assert dict(preview.retained_counts) == {"research_or_submission_dependency": 2}
+
+    result = prune_pnl_series(database, observed_at=NOW)
+    assert result.deleted_count == 1
+    with read_database(database) as connection:
+        alphas = {row[0] for row in connection.execute("SELECT platform_alpha_id FROM platform_pnl_series")}
+        assert alphas == {"frontier_root", "active_frontier_branch"}
+        assert connection.execute("SELECT COUNT(*) FROM backtest_mutations").fetchone()[0] == 2

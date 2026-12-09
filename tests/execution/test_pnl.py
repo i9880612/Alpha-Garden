@@ -6,23 +6,32 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from execution.backtests import record_submission_accepted
+from execution.backtests import prepare_backtest_task, record_submission_accepted
+from execution.pnl import task_requires_pnl
 from execution.real_backtests import advance_real_backtest
 from execution.driver import advance_automated_run
 from execution.runner import run_automated_run
 from execution.runs import fail_automated_run
 from alpha_garden.console import run_progress_console
 from execution.progress import live_progress
+from generation.ideas import COMBO_TEMPLATE_ID
 from persistence.database import open_database
-from persistence.backtests import get_backtest_task
+from persistence.backtests import (
+    BacktestMutationRecord,
+    create_backtest_mutation,
+    get_backtest_task,
+    initialize_mutation_reference_schema,
+)
+from persistence.formula_ideas import FormulaIdeaRecord, initialize_formula_idea_schema, record_formula_idea
 from persistence.pnl import list_pnl_series
 from persistence.runs import get_automated_run, list_automated_run_backtests
+from persistence.seeds import initialize_signal_seed_schema
 from tests.execution import test_real_backtests as fixtures
 from tests.execution import test_driver as driver_fixtures
 from tests.execution import test_runner as runner_fixtures
 from tests.learning.test_seed_correlation import series
 from worldquant.backtests import (
-    BacktestPollObservation, BacktestYearlyStatsObservation,
+    BacktestPollObservation, BacktestYearlyStatsObservation, STANDARD_REGULAR_CHECK_NAMES,
     WorldQuantDetailMetricUnavailable, WorldQuantProtocolError, WorldQuantZeroCapitalResult,
     parse_backtest_detail,
 )
@@ -62,21 +71,140 @@ def test_score_then_pnl_before_yearly_stats_without_waiting_for_batch(task, qual
     case, _, client = task
     if not quality_passed:
         payload = case._detail_payload()
+        payload["is"]["sharpe"] = 0.5
+        payload["is"]["fitness"] = 0.3
         payload["is"]["checks"] = [{"name": "LOW_SHARPE", "result": "FAIL"}]
         client.fetch_backtest_detail.return_value = parse_backtest_detail(payload,
             expected_alpha_id="alpha-1", expected_formula=case.formula, expected_settings=case.settings.as_platform_dict())
     assert advance(task, 0).action == "detail_ready"
     assert advance(task, 1).action == "detail_captured"
     client.fetch_pnl.assert_not_called()
-    assert advance(task, 2).action == "pnl_captured"
-    client.fetch_backtest_yearly_stats.assert_not_called()
-    with open_database(case.database_path) as connection:
-        assert list_pnl_series(connection)[0].points == client.fetch_pnl.return_value.points
-    assert advance(task, 3).action == "completed"
-    assert advance(task, 4).action == "already_completed"
-    client.fetch_pnl.assert_called_once_with(platform_alpha_id="alpha-1")
-    assert [call[0] for call in client.method_calls] == [
-        "poll_backtest", "fetch_backtest_detail", "fetch_pnl", "fetch_backtest_yearly_stats"]
+    if quality_passed:
+        assert advance(task, 2).action == "pnl_captured"
+        client.fetch_backtest_yearly_stats.assert_not_called()
+        with open_database(case.database_path) as connection:
+            assert list_pnl_series(connection)[0].points == client.fetch_pnl.return_value.points
+        assert advance(task, 3).action == "completed"
+        assert advance(task, 4).action == "already_completed"
+        client.fetch_pnl.assert_called_once_with(platform_alpha_id="alpha-1")
+        assert [call[0] for call in client.method_calls] == [
+            "poll_backtest", "fetch_backtest_detail", "fetch_pnl", "fetch_backtest_yearly_stats"]
+    else:
+        assert advance(task, 2).action == "completed"
+        assert advance(task, 3).action == "already_completed"
+        client.fetch_pnl.assert_not_called()
+        with open_database(case.database_path) as connection:
+            assert list_pnl_series(connection) == ()
+        assert [call[0] for call in client.method_calls] == [
+            "poll_backtest", "fetch_backtest_detail", "fetch_backtest_yearly_stats"]
+
+
+def test_pnl_captured_only_for_needed_unqualified_roles(tmp_path):
+    case = fixtures.RealBacktestExecutionTests()
+    case.setUp()
+    try:
+        with open_database(case.database_path) as connection:
+            initialize_formula_idea_schema(connection)
+            initialize_signal_seed_schema(connection)
+            initialize_mutation_reference_schema(connection)
+
+        def run_case(
+            alpha_id: str,
+            formula: str,
+            *,
+            sharpe: float,
+            fitness: float,
+            returns: float = 0.08,
+            failed_checks: set[str],
+            parent_task_id: str | None = None,
+            idea_template: str | None = None,
+            expect_pnl: bool,
+        ) -> str:
+            with open_database(case.database_path) as connection:
+                prep = prepare_backtest_task(
+                    connection, account_scope="group-account", formula=formula,
+                    settings=case.settings.as_platform_dict(), created_at="2026-08-29T00:01:00+00:00",
+                )
+                if parent_task_id is not None:
+                    create_backtest_mutation(connection, BacktestMutationRecord(
+                        prep.task.task_id, parent_task_id, "field_swap", "formula", "rank(close)", formula,
+                    ))
+                if idea_template is not None:
+                    record_formula_idea(connection, FormulaIdeaRecord(
+                        prep.task.task_id, idea_template, "price_action", ("close",), "h",
+                    ))
+                record_submission_accepted(
+                    connection, prep.task.task_id,
+                    remote_id=f"https://api.worldquantbrain.com/simulations/{alpha_id}",
+                    observed_at="2026-08-29T00:02:00+00:00",
+                )
+            payload = case._detail_payload()
+            payload["id"] = alpha_id
+            payload["regular"]["code"] = formula
+            payload["is"]["sharpe"] = sharpe
+            payload["is"]["fitness"] = fitness
+            payload["is"]["returns"] = returns
+            payload["is"]["checks"] = [
+                {"name": name, "result": "FAIL" if name in failed_checks else "PASS"}
+                for name in sorted(STANDARD_REGULAR_CHECK_NAMES)
+            ]
+            client = Mock()
+            client.poll_backtest.return_value = BacktestPollObservation("completed", alpha_id, "COMPLETE", None)
+            client.fetch_backtest_detail.return_value = parse_backtest_detail(
+                payload, expected_alpha_id=alpha_id, expected_formula=formula,
+                expected_settings=case.settings.as_platform_dict(),
+            )
+            client.fetch_backtest_yearly_stats.return_value = BacktestYearlyStatsObservation("ready", (), None)
+            client.fetch_pnl.return_value = PnlObservation(series(alpha_id, [math.sin(i) for i in range(300)]).points)
+
+            assert advance_real_backtest(
+                case.database_path, client, prep.task.task_id, observed_at="2026-08-29T00:03:00+00:00"
+            ).action == "detail_ready"
+            assert advance_real_backtest(
+                case.database_path, client, prep.task.task_id, observed_at="2026-08-29T00:03:01+00:00"
+            ).action == "detail_captured"
+            with open_database(case.database_path) as connection:
+                assert task_requires_pnl(connection, get_backtest_task(connection, prep.task.task_id)) is expect_pnl
+            next_step = advance_real_backtest(
+                case.database_path, client, prep.task.task_id, observed_at="2026-08-29T00:03:02+00:00"
+            )
+            if expect_pnl:
+                assert next_step.action == "pnl_captured"
+                client.fetch_pnl.assert_called_once_with(platform_alpha_id=alpha_id)
+                assert advance_real_backtest(
+                    case.database_path, client, prep.task.task_id, observed_at="2026-08-29T00:03:03+00:00"
+                ).action == "completed"
+            else:
+                assert next_step.action == "completed"
+                client.fetch_pnl.assert_not_called()
+            return prep.task.task_id
+
+        parent_id = run_case(
+            "alpha-seed-root", "rank(close)", sharpe=1.2, fitness=0.8,
+            failed_checks={"LOW_FITNESS"}, expect_pnl=True,
+        )
+        run_case(
+            "alpha-companion", "rank(open)", sharpe=0.8, fitness=0.5,
+            failed_checks={"LOW_SHARPE", "LOW_FITNESS"}, idea_template="reversal", expect_pnl=True,
+        )
+        run_case(
+            "alpha-combo-fail", "rank(high)", sharpe=0.8, fitness=0.5,
+            failed_checks={"LOW_SHARPE", "LOW_FITNESS"}, idea_template=COMBO_TEMPLATE_ID, expect_pnl=False,
+        )
+        run_case(
+            "alpha-concentrated", "rank(low)", sharpe=0.8, fitness=0.5,
+            failed_checks={"LOW_FITNESS", "CONCENTRATED_WEIGHT"}, idea_template="reversal", expect_pnl=False,
+        )
+        run_case(
+            "alpha-cured-child", "rank(vwap)", sharpe=1.3, fitness=0.9, returns=0.12,
+            failed_checks={"LOW_FITNESS"}, parent_task_id=parent_id, expect_pnl=True,
+        )
+        run_case(
+            "alpha-uncured-child", "rank(volume)", sharpe=0.7, fitness=0.4, returns=0.02,
+            failed_checks={"LOW_FITNESS"}, parent_task_id=parent_id, expect_pnl=False,
+        )
+    finally:
+        case.doCleanups()
 
 
 @pytest.mark.parametrize("state", ["pending", "failed", "error"])

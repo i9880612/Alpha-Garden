@@ -36,9 +36,10 @@ function MetricSeries({ taskId, alphaId, savedPnl, metric, active, session, them
   const [attemptCount, setAttemptCount] = useState(0);
   const attempts = useRef(0);
   const csrfToken = session?.csrf_token, readOnly = session?.read_only;
+  const hasSavedPnl = metric === "pnl" && Boolean(savedPnl?.points?.some(point => point[1] !== null));
   const colors = chartPalette(theme);
   useEffect(() => {
-    if (!active || !alphaId || !csrfToken || readOnly || error || (remote && remote.state !== "pending") || attempts.current >= 3) return;
+    if (hasSavedPnl || !active || !alphaId || !csrfToken || readOnly || error || (remote && remote.state !== "pending") || attempts.current >= 3) return;
     const delay = remote?.refresh_after_seconds ?? 0;
     if (delay > 30) return;
     const request = new AbortController();
@@ -64,12 +65,12 @@ function MetricSeries({ taskId, alphaId, savedPnl, metric, active, session, them
       }
     }, delay * 1000);
     return () => { clearTimeout(timer); request.abort(); setLoading(false); };
-  }, [active, alphaId, csrfToken, readOnly, taskId, metric, remote, error]);
+  }, [active, alphaId, csrfToken, readOnly, taskId, metric, remote, error, hasSavedPnl]);
   const fallback = metric === "pnl" && remote?.state !== "ready" ? savedPnl : null;
   const points = remote?.state === "ready" ? remote.points : fallback?.points;
   const observed = remote?.state === "ready" ? remote.observed_at : fallback?.observed_at;
-  const waiting = loading || (!readOnly && !!alphaId && !error && (!remote
-    || (remote.state === "pending" && attemptCount < 3 && remote.refresh_after_seconds <= 30)));
+  const waiting = !hasSavedPnl && (loading || (!readOnly && !!alphaId && !error && (!remote
+    || (remote.state === "pending" && attemptCount < 3 && remote.refresh_after_seconds <= 30))));
   return <Space direction="vertical" style={{ width: "100%" }} size={12}>
       {error && <Alert type="error" showIcon message={errorMessage(error, zh)} />}
           {remote?.state === "error" && <Alert type="error" showIcon style={{ marginBottom: 12 }}

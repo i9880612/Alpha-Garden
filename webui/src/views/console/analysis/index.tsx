@@ -145,13 +145,13 @@ export default function AnalysisPage() {
         ["同一回测配置", "每次展示一组完全相同的回测设置，默认选样本最多的一组，可切换查看其他组。不会混合不同股票池、延迟或中性化设置。"],
         ["平台检测", "优先采用最新保存的完整检查，没有完整检查时采用回测结束快照。较新的待定、错误或缺失明细不会回退成旧的通过。指标分组依据检查结论；阈值一致时显示参考线。"],
         ["本地相关性与 10% 条件", "复用研究引擎的日收益比较规则，要求至少 252 个匹配区间。相关系数低于 0.7，或高相关且 Sharpe 至少达到参考公式的 1.10 倍，才满足该比较对象。所有参考均满足才显示通过；已有明确失败则显示未通过。缺失、平坦或重叠不足的曲线保持待定，无比较对象单列。"],
-        ["数据读取", "分析统计只使用本地已保存数据。公式详情与公式库一致：打开时获取平台 PnL，切换标签时按需获取 Sharpe 或 Turnover；服务以只读模式启动时不获取平台曲线。这些操作不触发回测或提交，本地通过也不绕过既有提交检查与研究机会保护。"],
+        ["数据读取", "分析统计只使用本地已保存数据。仅研究所需的公式会将 PnL 持久化到数据库；公式详情与公式库一致：本地已有 PnL 时直接展示，未落库时打开抽屉实时从平台获取且不写入数据库；切换标签按需获取 Sharpe 或 Turnover，只读模式不获取平台曲线。这些操作不触发回测或提交，本地通过也不绕过既有提交检查与研究机会保护。"],
       ] : [
         ["Scope", "One row per task for the current account. Finished tasks use completion time; in-progress tasks use submission time. Unsent candidates are excluded. The range is not the strategy's backtest years."],
         ["Configuration", "One exact set of backtest settings at a time, initially the largest group. Other settings can be selected without mixing universes, delays or neutralization."],
         ["Platform checks", "Use the latest saved full check, otherwise the backtest snapshot. A newer pending, error or incomplete observation never revives an older pass. Grouping follows check results; shared limits provide reference lines."],
         ["Local correlation and 10% improvement", "Reuses the engine's daily-return comparison, requiring at least 252 matched intervals. Each reference must have correlation below 0.7 or candidate Sharpe at least 1.10 times the reference Sharpe. All references must satisfy the rule for a pass; a known failure rejects. Missing, flat or insufficient curves remain pending. No references is a separate state."],
-        ["Data access", "Analysis uses saved local data. Formula details behave like the formula library: opening a drawer fetches platform PnL, and selecting Sharpe or Turnover fetches that series on demand. Read-only services disable platform curves. These actions do not trigger backtests or submissions; local passes do not bypass formal checks or research-opportunity protection."],
+        ["Data access", "Analysis uses saved local data. Only research-needed formulas persist PnL locally; formula details behave like the formula library: saved local PnL displays directly, while unstored PnL fetches live from the platform on open without saving to the database, and selecting Sharpe or Turnover fetches that series on demand. Read-only services disable platform curves. These actions do not trigger backtests or submissions; local passes do not bypass formal checks or research-opportunity protection."],
       ]).map(([title, description]) => <section key={title}><h4>{title}</h4><p>{description}</p></section>)}</div>
     </Modal>
     {taskId && <FormulaDetails key={taskId} taskId={taskId} zh={zh} onClose={() => setTaskId(undefined)} />}

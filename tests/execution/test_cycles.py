@@ -304,7 +304,12 @@ class AutomatedCyclePlanningTests(unittest.TestCase):
                                          created_at="2026-08-30T00:05:00+08:00")
         self.assertTrue(recovered.recovered)
         self.assertEqual(recovered.backtests, plan.backtests)
-        self._complete_plan(plan, observed_at="2026-08-30T00:06:00+08:00", capture_pnl=False)
+        self._complete_plan(
+            plan,
+            observed_at="2026-08-30T00:06:00+08:00",
+            qualified_task_id=plan.backtests[0].task.task_id,
+            capture_pnl=False,
+        )
         from execution.driver import advance_automated_run
         from tests.learning.test_seed_correlation import independent_series
         from worldquant.pnl import PnlObservation
@@ -315,7 +320,7 @@ class AutomatedCyclePlanningTests(unittest.TestCase):
             result = advance_automated_run(self.database_path, client, run_id,
                                           observed_at="2026-08-30T00:07:00+08:00")
         self.assertEqual({call.kwargs["platform_alpha_id"] for call in client.fetch_pnl.call_args_list},
-                         {f"alpha-{item.task.task_id}" for item in plan.backtests})
+                         {f"alpha-{plan.backtests[0].task.task_id}"})
         self.assertEqual(result.run.status, "completed")
         self.assertEqual(result.run.current_cycle, 1)
         with open_database(self.database_path) as connection:

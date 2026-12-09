@@ -29,6 +29,7 @@ from persistence.backtests import (
     list_terminal_backtests,
 )
 from persistence.database import open_database
+from persistence.pnl import list_pnl_series
 from persistence.runs import initialize_run_schema
 from persistence.submissions import initialize_submission_schema
 from worldquant.backtests import BacktestSettings, WorldQuantProtocolError
@@ -689,7 +690,6 @@ class RealBacktestExecutionTests(unittest.TestCase):
             ).action,
             "detail_captured",
         )
-        self._capture_pnl(prepared.task.task_id, "2026-08-29T00:03:31+00:00")
         client, _ = self._authenticated_client(
             self._response(200, self._yearly_payload())
         )
@@ -712,6 +712,8 @@ class RealBacktestExecutionTests(unittest.TestCase):
             ),
             (("LOW_SHARPE", "FAIL"),),
         )
+        with open_database(self.database_path) as connection:
+            self.assertEqual(list_pnl_series(connection), ())
 
     def test_zero_capital_detail_uses_specific_failure_code(self) -> None:
         prepared = self._prepare()

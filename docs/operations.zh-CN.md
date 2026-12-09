@@ -111,7 +111,7 @@ alpha-garden storage vacuum
 - 写连接通过 `open_database` 启用 SQLite WAL 模式（`PRAGMA journal_mode = WAL`、`PRAGMA synchronous = NORMAL`），网页端与命令行只读查询不阻塞正常写入提交。
 - `inspect` 和 `prune --dry-run` 为只读命令：不读账号、不访问平台、不迁移数据库。
 - `inspect` 分别列出数据库文件、WAL、空闲页和 PnL 大小，并按每天新增曲线数估算增长。
-- `prune` 必须显式传入 `--dry-run` 或 `--apply`（保留期默认 90 天、最少 30 天）；只挑选旧的、非 SC 检查明确失败且没有任何保护依赖的曲线。已提交参照、SC 恢复参照、谱系、种子、仍可供组合增强使用的单模板伴侣信号（`|Sharpe| >= 0.7` 且未触发 `CONCENTRATED_WEIGHT` 失败）、未完成运行及提交相关记录都受保护。
+- `prune` 必须显式传入 `--dry-run` 或 `--apply`（保留期默认 90 天、最少 30 天）；只挑选旧的、非 SC 检查明确失败且没有任何保护依赖的曲线。已提交参照、SC 恢复参照及其父子、种子根、活跃前沿分支、仍可供组合增强使用的单模板伴侣信号（`|Sharpe| >= 0.7` 且未触发 `CONCENTRATED_WEIGHT` 失败）、未完成运行及提交相关记录都受保护；超出保留期的已淘汰失败变异子代允许清理。
 - `prune --apply` 在 `exclusive_run_process` 进程锁和 `BEGIN IMMEDIATE` 事务内重新核对并仅删除合格的 `platform_pnl_series` 行（任务、回测结果、检查与年度统计全部保留）；加 `--vacuum` 时会在提交后立即执行 `VACUUM` 并截断 WAL。
 - `storage vacuum` 在进程锁保护下压缩空闲页并截断 WAL，回收磁盘空间且不改动表内业务行。
 
