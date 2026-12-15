@@ -21,6 +21,7 @@ from persistence.console_research import catalog_page, formula_children_page, fo
 from generation.formula import analyze_formula
 from generation.parser import parse_formula
 from persistence.runs import get_automated_run
+from persistence.submissions import list_formal_submission_attempts
 from persistence.console import (archive_facts, attempted_task_ids, completed_dates, latest_cycle_backtest_facts, failed_backtest_checks, formula_facts, formula_page,
                                  read_console_database, recent_backtest_facts, run_facts,
                                  run_backtest_counts, submitted_facts, submission_facts)
@@ -93,19 +94,25 @@ class ConsoleReader:
                 return {"items": rows, "total": total, "page": page, "page_size": page_size,
                         "unstarted": counts.get("planned", 0), "inflight": counts.get("inflight", 0)}
             rows = self._facts(connection, account)
+            if category in {"optimization", "archive"}:
+                retry_ids = {a.task_id for a in list_formal_submission_attempts(connection, account_scope=account)
+                             if a.can_restart_check}
             if category == "optimization":
                 ids = set(load_signal_frontiers(connection, optimization_only=True).active_branch_task_ids)
-                rows = [row for row in rows if row["task_id"] in ids]
                 submittable = set(load_submission_opportunity_ids(
-                    connection, account_scope=account, include_optimization=True))
+                    connection, account_scope=account, include_optimization=True, source="optimization"))
+                ids.update(retry_ids & submittable)
+                rows = [row for row in rows if row["task_id"] in ids]
                 for row in rows:
                     row["can_submit"] = row["task_id"] in submittable
+                    row["can_retry_submission"] = row["can_submit"] and row["task_id"] in retry_ids
             elif category == "archive":
                 archive = load_submittable_qualified_candidates(connection, account_scope=account)
                 by_id = {row["task_id"]: row for row in rows}
                 rows = [by_id[s.task.task_id] for s in archive if s.task.task_id in by_id]
                 for row in rows:
                     row["can_submit"] = True
+                    row["can_retry_submission"] = row["task_id"] in retry_ids
             elif category == "candidates":
                 by_id = {row["task_id"]: row for row in rows}
                 if grade.startswith("RANKED_"):

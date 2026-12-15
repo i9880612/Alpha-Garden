@@ -5,7 +5,7 @@ import logging
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from execution.submissions import (
@@ -20,10 +20,12 @@ from persistence.backtests import get_backtest_task, list_active_backtest_tasks
 from persistence.database import open_database
 from persistence.runs import get_automated_run, list_active_automated_runs
 from execution.submission_queue import (
+    RANKED_GRADES, in_ranked_scope,
     list_ranked_submission_candidates, list_submission_candidates, require_selected_submission,
 )
 from persistence.submissions import (
     FORMAL_SUBMISSION_ACTIVE_STATUSES,
+    FORMAL_SUBMISSION_RATE_LIMITED,
     FORMAL_SUBMISSION_UNRESOLVED_STATUSES,
     FormalSubmissionAttemptRecord,
     list_formal_submission_attempts,
@@ -71,6 +73,15 @@ class SubmissionQueueCompletion:
         )
 
 
+def _require_submission_cooldown_elapsed(attempts, observed):
+    for attempt in attempts:
+        if attempt.failure_code == FORMAL_SUBMISSION_RATE_LIMITED and attempt.retry_not_before:
+            delay = (datetime.fromisoformat(attempt.retry_not_before) - observed).total_seconds()
+            if delay > 0:
+                raise WorldQuantRequestError(FORMAL_SUBMISSION_RATE_LIMITED, status_code=429,
+                    retryable=True, outcome_unknown=False, retry_after_seconds=delay)
+
+
 def submit_queued_alphas(
     database_path: str | Path,
     environment_path: str | Path,
@@ -98,11 +109,18 @@ def submit_queued_alphas(
     with exclusive_run_process(database_path):
         observed = checked_clock()
         with open_database(database_path) as connection:
+            attempts = list_formal_submission_attempts(connection, account_scope=settings.account_scope)
+            _require_submission_cooldown_elapsed(attempts, observed)
+            if only_task_ids is not None and any(
+                    a.requires_resume and a.task_id not in only_task_ids
+                    for a in attempts):
+                raise ValueError("formal_submission_other_attempt_active")
             if selected_task_id is not None:
-                require_selected_submission(connection, account_scope=settings.account_scope, task_id=selected_task_id, source=source)
+                require_selected_submission(connection, account_scope=settings.account_scope,
+                                            task_id=selected_task_id, source=source, observed_at=observed)
             queued_task_ids = frozenset(
                 item.task_id for item in list_submission_candidates(
-                    connection, account_scope=settings.account_scope, source=source, grade=grade,
+                    connection, account_scope=settings.account_scope, source=source, grade=grade, observed_at=observed,
                 )
                 if (selected_task_id is None or item.task_id == selected_task_id)
                 and (only_task_ids is None or item.task_id in only_task_ids)
@@ -175,26 +193,23 @@ def run_submission_queue(
     wait = waiter or time.sleep
     with open_database(database_path) as connection:
         require_standalone_submission_scope(connection, account_scope)
+        observed = _aware_time(current_time())
+        attempts = list_formal_submission_attempts(connection, account_scope=account_scope)
+        _require_submission_cooldown_elapsed(attempts, observed)
         if selected_task_id is not None:
-            require_selected_submission(connection, account_scope=account_scope, task_id=selected_task_id, source=source)
+            require_selected_submission(connection, account_scope=account_scope, task_id=selected_task_id,
+                                        source=source, observed_at=observed)
         queue = list_submission_candidates(
             connection,
             account_scope=account_scope,
             source=source,
-            grade=grade,
+            grade=grade, observed_at=observed,
         )
         if queued_task_ids is not None:
             queue = tuple(item for item in queue if item.task_id in queued_task_ids)
         if selected_task_id is not None:
             queue = tuple(item for item in queue if item.task_id == selected_task_id)
-        active_attempts = tuple(
-            attempt
-            for attempt in list_formal_submission_attempts(
-                connection,
-                account_scope=account_scope,
-            )
-            if attempt.status in FORMAL_SUBMISSION_ACTIVE_STATUSES
-        )
+        active_attempts = tuple(a for a in attempts if a.requires_resume)
         active_grade = None
         if len(active_attempts) == 1 and active_attempts[0].source == "qualified_archive":
             snapshot = get_backtest_task(connection, active_attempts[0].task_id)
@@ -250,6 +265,9 @@ def run_submission_queue(
     step_count = 0
     platform_request_count = 0
     consecutive_read_failures = 0
+    # Freeze retry authority at command entry. A timeout cannot renew its own budget.
+    restart_ids = {a.task_id for a in attempts if a.can_restart_check and a.task_id in authorized_task_ids}
+    finished_ids = set()
     while True:
         if not client.authenticated:
             client.authenticate()
@@ -263,7 +281,8 @@ def run_submission_queue(
                 client,
                 account_scope=account_scope,
                 observed_at=observed.isoformat(),
-                authorized_task_ids=frozenset(authorized_task_ids),
+                authorized_task_ids=frozenset(authorized_task_ids - finished_ids),
+                restart_ids=frozenset(restart_ids),
                 allow_expired_confirmation=bool(expired_reconciliation_task_ids),
                 source=source,
             )
@@ -271,9 +290,9 @@ def run_submission_queue(
             consecutive_read_failures += 1
             step_count += 1
             platform_request_count += 1
-            handled = _handle_manual_read_failure(
+            handled = _handle_manual_request_failure(
                 database_path, account_scope=account_scope,
-                authorized_task_ids=frozenset(authorized_task_ids), error=exc,
+                authorized_task_ids=frozenset(authorized_task_ids - restart_ids), error=exc,
                 failure_count=consecutive_read_failures,
                 observed_at=_aware_time(current_time()),
             )
@@ -281,10 +300,11 @@ def run_submission_queue(
                 raise
             task_id, delay = handled
             if delay is None:
-                progress.observe(task_id)
+                progress.observe(task_id, unclaimed_retries=frozenset(restart_ids))
                 consecutive_read_failures = 0
                 continue
             logging.getLogger("execution.progress").info(
+                "请求暂未成功（%s），%g 秒后重试" if exc.status_code == 429 else
                 "提交前读取暂未成功（%s），%g 秒后重试；尚未发送正式提交。",
                 exc.code, delay,
             )
@@ -297,18 +317,23 @@ def run_submission_queue(
         if advanced.task_id is not None:
             if advanced.task_id not in authorized_task_ids:
                 raise ValueError("formal_submission_authority_scope_changed")
+            if advanced.action == "formal_submission_prepared":
+                restart_ids.discard(advanced.task_id)
+            if advanced.action in {"formal_submission_check_timeout", "formal_submission_deferred"}:
+                finished_ids.add(advanced.task_id)
         if advanced.platform_request_performed:
             consecutive_read_failures = 0
             platform_request_count += 1
             if advanced.task_id is not None:
                 expired_reconciliation_task_ids.discard(advanced.task_id)
-        progress.observe(advanced.task_id)
+        progress.observe(advanced.task_id, unclaimed_retries=frozenset(restart_ids))
         if advanced.phase_terminal or max_submissions is not None:
             completion = _completion(
                 database_path,
                 account_scope=account_scope,
                 authorized_task_ids=frozenset(authorized_task_ids),
                 initial_queue_count=initial_queue_count,
+                unclaimed_retries=restart_ids, finished_ids=finished_ids, observed_at=observed,
                 step_count=step_count,
                 platform_request_count=platform_request_count,
                 authentication_performed=authentication_performed,
@@ -327,7 +352,7 @@ def run_submission_queue(
             wait(delay)
 
 
-def _handle_manual_read_failure(
+def _handle_manual_request_failure(
     database_path: str | Path, *, account_scope: str,
     authorized_task_ids: frozenset[str], error: WorldQuantRequestError,
     failure_count: int,
@@ -340,13 +365,12 @@ def _handle_manual_read_failure(
         active = tuple(
             item for item in list_formal_submission_attempts(
                 connection, account_scope=account_scope
-            ) if item.status in FORMAL_SUBMISSION_ACTIVE_STATUSES
+            ) if item.status in FORMAL_SUBMISSION_ACTIVE_STATUSES and item.task_id in authorized_task_ids
         )
         if len(active) != 1:
             return None
         attempt = active[0]
-        if (attempt.task_id not in authorized_task_ids
-                or attempt.submission_mode != "manual"
+        if (attempt.submission_mode != "manual"
                 or attempt.status not in {"detail_pending", "check_pending"}
                 or attempt.submission_claimed_at is not None):
             return None
@@ -355,12 +379,21 @@ def _handle_manual_read_failure(
             return None
         delay = max(min(60.0, float(2 ** min(failure_count - 1, 6))),
                     error.retry_after_seconds or 0.0)
+        if error.status_code == 429:
+            delay = max(60.0, delay)
+            replace_formal_submission_attempt(
+                connection, replace(attempt, failure_code=FORMAL_SUBMISSION_RATE_LIMITED,
+                                    retry_not_before=(observed_at + timedelta(seconds=delay)).isoformat(),
+                                    updated_at=observed_at.isoformat()),
+                expected_status=attempt.status, expected_updated_at=attempt.updated_at)
         started = datetime.fromisoformat(attempt.created_at)
         remaining = run.max_pending_seconds - (observed_at - started).total_seconds()
+        if error.status_code in {401, 403}:
+            return None
         if error.retryable and failure_count < run.max_request_failures and delay <= remaining:
             return attempt.task_id, delay
         # Account-wide restrictions and unknown errors must not consume a candidate.
-        if error.status_code in {401, 403, 429} or not error.retryable:
+        if error.status_code == 429 or not error.retryable:
             return None
         replace_formal_submission_attempt(
             connection,
@@ -383,6 +416,9 @@ def _completion(
     authentication_performed: bool,
     max_submissions: int | None,
     source: str = "queue",
+    unclaimed_retries: set[str] | frozenset[str] = frozenset(),
+    finished_ids: set[str] | frozenset[str] = frozenset(),
+    observed_at: datetime | None = None,
 ) -> SubmissionQueueCompletion:
     with open_database(database_path) as connection:
         attempts = tuple(
@@ -391,14 +427,14 @@ def _completion(
                 connection,
                 account_scope=account_scope,
             )
-            if attempt.task_id in authorized_task_ids
+            if attempt.task_id in authorized_task_ids and attempt.task_id not in unclaimed_retries
         )
         remaining_queue_count = sum(
-            record.task_id in authorized_task_ids
+            record.task_id in authorized_task_ids and record.task_id not in finished_ids
             for record in list_submission_candidates(
                 connection,
                 account_scope=account_scope,
-                source=source,
+                source=source, observed_at=observed_at,
             )
         )
     statuses = [attempt.status for attempt in attempts]
@@ -482,26 +518,45 @@ def submit_ranked_alphas(
     client = make_client(settings)
     shared = {"poll_interval_seconds": poll_interval_seconds, "clock": clock, "waiter": waiter,
               "client_factory": lambda _settings: client}
+    if minimum_grade not in RANKED_GRADES:
+        raise ValueError("formal_submission_grade_filter_invalid")
+    _validate_poll_interval(poll_interval_seconds)
     tried: set[str] = set()
     totals = None
     succeeded = 0
     while succeeded < max_submissions:
         with open_database(database_path) as connection:
-            ranked = list_ranked_submission_candidates(
-                connection, account_scope=settings.account_scope, minimum_grade=minimum_grade)
-        candidate = next((item for item in ranked if item.record.task_id not in tried), None)
-        if candidate is None:
-            break
-        task_id = candidate.record.task_id
+            attempts = list_formal_submission_attempts(connection, account_scope=settings.account_scope)
+            observed = _aware_time((clock or _utc_now)())
+            _require_submission_cooldown_elapsed(attempts, observed)
+            active = [a for a in attempts if a.requires_resume]
+            if any(a.submission_mode != "manual" for a in active):
+                raise ValueError("formal_submission_automated_attempt_exists")
+            if len(active) > 1:
+                raise ValueError("formal_submission_active_attempt_conflict")
+            if active:
+                attempt = active[0]
+                task_id, source = attempt.task_id, attempt.source
+                grade = get_backtest_task(connection, task_id).result.grade
+                if (attempt.status not in FORMAL_SUBMISSION_UNRESOLVED_STATUSES
+                        and not in_ranked_scope(grade, source, minimum_grade)):
+                    raise ValueError("formal_submission_other_attempt_active")
+            else:
+                ranked = list_ranked_submission_candidates(
+                    connection, account_scope=settings.account_scope, minimum_grade=minimum_grade, observed_at=observed)
+                candidate = next((item for item in ranked if item.record.task_id not in tried), None)
+                if candidate is None:
+                    break
+                task_id, source, grade = candidate.record.task_id, candidate.source, candidate.grade
         tried.add(task_id)
         logging.getLogger("execution.progress").info(
-            "按评级从高到低提交：下一条 %s（评级 %s，来源 %s）", task_id, candidate.grade, candidate.source)
-        if candidate.source == "queue":
+            "按评级从高到低提交：下一条 %s（评级 %s，来源 %s）", task_id, grade, source)
+        if source == "queue":
             completion = submit_queued_alphas(database_path, environment_path, max_submissions=1,
                                               source="queue", only_task_ids=frozenset({task_id}), **shared)
         else:
             completion = submit_queued_alphas(database_path, environment_path, max_submissions=1,
-                                              source=candidate.source, selected_task_id=task_id, **shared)
+                                              source=source, selected_task_id=task_id, **shared)
         succeeded += completion.submitted_count - completion.already_active_count
         totals = completion if totals is None else replace(
             completion,

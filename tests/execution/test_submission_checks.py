@@ -23,6 +23,94 @@ from worldquant.submissions import FormalCheckObservation
 
 
 class SubmissionCheckTests(unittest.TestCase):
+    def test_new_reference_sharpe_resolves_pending_after_local_timers_end(self):
+        from dataclasses import replace
+        from persistence.pnl import list_pnl_series, save_pnl_series
+        from persistence.submissions import list_platform_submitted_alphas, record_platform_submitted_alphas
+
+        tasks, _ = self.fixture._completed_run(("rank(close)",))
+        account = "group-account"
+        self.fixture._record_submitted_alpha(platform_alpha_id="peer", formula="rank(open)")
+        with open_database(self.database_path) as connection:
+            connection.execute("DELETE FROM submission_queue")
+            connection.execute("DELETE FROM submission_checks")
+            connection.execute("DELETE FROM platform_pnl_series WHERE platform_alpha_id='peer'")
+            [curve] = list_pnl_series(connection, account_scope=account)
+            save_pnl_series(connection, replace(curve, platform_alpha_id="peer"))
+            [ref] = list_platform_submitted_alphas(connection, account_scope=account)
+        clock = fixture.FakeTime("2026-09-04T01:00:00+00:00")
+        check_completed_backtest(self.database_path, None, tasks[0], observed_at=clock.now().isoformat())
+        for _ in range(3):
+            clock.wait(120)
+            advance_deferred_submission_check(self.database_path, None,
+                account_scope=account, observed_at=clock.now().isoformat())
+        with open_database(self.database_path) as connection:
+            pending = get_submission_check(connection, tasks[0])
+            self.assertIn("PENDING", pending.payload_json)
+            self.assertIsNone(pending.retry_not_before)
+            record_platform_submitted_alphas(connection, (replace(ref, observed_at=clock.now().isoformat(),
+                raw_payload={**ref.raw_payload, "is": {"sharpe": 1.0}}),))
+        advance_deferred_submission_check(self.database_path, None, account_scope=account,
+                                          observed_at=clock.now().isoformat())
+        with open_database(self.database_path) as connection:
+            self.assertEqual([row.task_id for row in list_formal_submission_queue(connection)], list(tasks))
+
+    def test_cold_start_pending_peak_only_holds_its_own_lineage_until_curve_arrives(self):
+        from execution.submission_queue import list_submission_candidates
+        from persistence.pnl import list_pnl_series, save_pnl_series
+        tasks, _ = self.fixture._completed_run(("rank(close)", "rank(open)", "rank(volume)"),
+            sharpes=(1.5, 1.7, 1.6), lineage=(1, 0))
+        account = "group-account"
+        with open_database(self.database_path) as connection:
+            alpha = get_backtest_task(connection, tasks[1]).task.platform_alpha_id
+            [curve] = list_pnl_series(connection, account_scope=account, platform_alpha_ids=frozenset({alpha}))
+            connection.execute("DELETE FROM platform_pnl_series WHERE platform_alpha_id=?", (alpha,))
+            connection.execute("DELETE FROM submission_queue WHERE task_id=?", (tasks[1],))
+            connection.execute("DELETE FROM submission_checks WHERE task_id=?", (tasks[1],))
+        check_completed_backtest(self.database_path, None, tasks[1], observed_at="2026-09-04T00:10:00+00:00")
+        with open_database(self.database_path) as connection:
+            self.assertEqual([x.task_id for x in list_submission_candidates(
+                connection, account_scope=account)], [tasks[2]])
+            save_pnl_series(connection, curve)
+        # Backfill during the same settlement, well before the local timer expires.
+        check_completed_backtest(self.database_path, None, tasks[1], observed_at="2026-09-04T00:10:02+00:00")
+        with open_database(self.database_path) as connection:
+            self.assertEqual({r.task_id for r in list_submission_candidates(
+                connection, account_scope=account)}, {tasks[1], tasks[2]})
+
+    def test_missing_curve_isolated_and_late_evidence_wakes_exhausted_local_check(self):
+        from execution.submission_queue import list_submission_candidates
+        from persistence.pnl import list_pnl_series, save_pnl_series
+        tasks, _ = self.fixture._completed_run(("rank(close)", "rank(open)", "rank(volume)"))
+        account = "group-account"
+        with open_database(self.database_path) as connection:
+            alpha = get_backtest_task(connection, tasks[0]).task.platform_alpha_id
+            [curve] = list_pnl_series(connection, account_scope=account, platform_alpha_ids=frozenset({alpha}))
+            connection.execute("DELETE FROM platform_pnl_series WHERE platform_alpha_id=?", (alpha,))
+            connection.execute("DELETE FROM submission_queue WHERE task_id=?", (tasks[0],))
+            connection.execute("DELETE FROM submission_checks WHERE task_id=?", (tasks[0],))
+        clock = fixture.FakeTime("2026-09-04T00:10:00+00:00")
+        check_completed_backtest(self.database_path, None, tasks[0], observed_at=clock.now().isoformat())
+
+        def advance():
+            advance_deferred_submission_check(self.database_path, None,
+                account_scope=account, observed_at=clock.now().isoformat())
+
+        for _ in range(8):
+            clock.wait(120)
+            advance()
+        with open_database(self.database_path) as connection:
+            pending = get_submission_check(connection, tasks[0])
+            self.assertIn("PENDING", pending.payload_json)
+            self.assertLessEqual(pending.attempt_count, 3)
+            self.assertEqual({r.task_id for r in list_submission_candidates(
+                connection, account_scope=account)}, set(tasks[1:]))
+            save_pnl_series(connection, curve)
+        advance()
+        with open_database(self.database_path) as connection:
+            self.assertEqual({r.task_id for r in list_submission_candidates(
+                connection, account_scope=account)}, set(tasks))
+
     def test_late_sc_pass_archives_exhausted_parent_after_original_cycle_finished(self):
         from tests.execution import test_qualified_archive as archive_fixture
         from persistence.qualified_archive import list_qualified_alpha_archive

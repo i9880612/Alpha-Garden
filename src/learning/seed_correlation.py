@@ -91,6 +91,7 @@ class SeedCorrelationAssessment:
     reference_id: str | None
     compared: int
     required: int
+    peers: tuple[tuple[str, float], ...] = ()
 
 
 def submitted_seed(
@@ -110,7 +111,7 @@ def assess_seed_correlation(
     snapshot: BacktestSnapshot,
     references: tuple[PlatformSubmittedAlphaRecord, ...],
     series: tuple[PnlSeriesRecord, ...],
-    *, correlations: PnlCorrelations | None = None,
+    *, correlations: PnlCorrelations | None = None, require_candidate_curve: bool = False,
 ) -> SeedCorrelationAssessment:
     """Compare with every recorded submitted alpha of the same account.
 
@@ -122,6 +123,12 @@ def assess_seed_correlation(
     if submitted_seed(snapshot, refs):
         return SeedCorrelationAssessment("submitted", None, None, 0, len(refs))
     correlations = correlations or PnlCorrelations(series)
+    if require_candidate_curve and not refs:
+        # Cold start still needs a usable curve for comparing candidates.
+        key = snapshot.task.account_scope, snapshot.task.platform_alpha_id
+        if correlations.correlation(key, key, minimum_intervals=MIN_SEED_CORRELATION_INTERVALS,
+                                    calendar_years=CORRELATION_CALENDAR_YEARS) is None:
+            return SeedCorrelationAssessment("pending", None, None, 0, 0)
     measured = []
     states = []
     for ref in refs:
@@ -141,4 +148,5 @@ def assess_seed_correlation(
         state = "passed"
     else:
         state = "pending"
-    return SeedCorrelationAssessment(state, maximum, reference, len(measured), len(refs))
+    return SeedCorrelationAssessment(state, maximum, reference, len(measured), len(refs),
+                                     tuple((peer, value) for value, peer in measured))

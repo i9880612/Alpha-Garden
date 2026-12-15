@@ -15,6 +15,11 @@ class SubmissionCheckRecord:
     attempt_count: int = 1
     retry_not_before: str | None = None
 
+    @property
+    def local_payload(self) -> dict | None:
+        payload = json.loads(self.payload_json) if self.payload_json else None
+        return payload if isinstance(payload, dict) and payload.get("source") == "local" else None
+
 
 def initialize_submission_check_schema(connection: sqlite3.Connection) -> None:
     connection.execute("""
@@ -52,6 +57,23 @@ def list_submission_checks(
     return tuple(SubmissionCheckRecord(*row) for row in rows)
 
 
+def list_deferred_checks(connection: sqlite3.Connection, *, account_scope: str,
+                         platform_attempt_limit: int) -> tuple[SubmissionCheckRecord, ...]:
+    """Fetch timers, local evidence waits and older exhausted platform observations."""
+    rows = connection.execute("""
+        SELECT c.task_id, c.observed_at, c.payload_json, c.error_code, c.attempt_count, c.retry_not_before
+        FROM submission_checks c JOIN backtest_tasks t USING (task_id)
+        LEFT JOIN automated_run_backtests b USING (task_id)
+        LEFT JOIN automated_runs r ON r.run_id=b.run_id
+        WHERE t.account_scope=? AND t.status='completed' AND r.self_correlation_plan_json IS NULL
+          AND NOT EXISTS (SELECT 1 FROM formal_submission_attempts f WHERE f.task_id=c.task_id)
+          AND (c.retry_not_before IS NOT NULL OR json_type(c.payload_json, '$.missing_curves')='array'
+               OR (c.attempt_count>=? AND json_extract(c.payload_json, '$.source') IS NOT 'local'))
+        ORDER BY c.observed_at, c.task_id
+    """, (account_scope, platform_attempt_limit))
+    return tuple(SubmissionCheckRecord(*row) for row in rows)
+
+
 def save_submission_check(connection: sqlite3.Connection, record: SubmissionCheckRecord) -> None:
     if not record.task_id or datetime.fromisoformat(record.observed_at).utcoffset() is None:
         raise ValueError("submission_check_identity_invalid")
@@ -69,8 +91,12 @@ def save_submission_check(connection: sqlite3.Connection, record: SubmissionChec
     if existing is not None:
         if existing == record:
             return
+        # A local timer is advisory. Platform deadlines are never shortened.
+        earliest = existing.observed_at
+        if existing.retry_not_before and (existing.local_payload is None or record.local_payload is None):
+            earliest = existing.retry_not_before
         if (record.attempt_count != existing.attempt_count + 1
-                or datetime.fromisoformat(record.observed_at) < datetime.fromisoformat(existing.retry_not_before or existing.observed_at)):
+                or datetime.fromisoformat(record.observed_at) < datetime.fromisoformat(earliest)):
             raise ValueError("submission_check_observation_conflict")
     elif record.attempt_count != 1:
         raise ValueError("submission_check_attempt_count_invalid")

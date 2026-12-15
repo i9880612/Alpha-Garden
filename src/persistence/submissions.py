@@ -25,6 +25,7 @@ class PlatformSubmittedAlphaRecord:
         return normalize_submitted_formula(self.formula)
 
 
+FORMAL_SUBMISSION_RATE_LIMITED = "formal_submission_rate_limited"
 FORMAL_SUBMISSION_ACTIVE_STATUSES = frozenset(
     {
         "detail_pending",
@@ -62,6 +63,26 @@ class FormalSubmissionAttemptRecord:
     created_at: str
     updated_at: str
     source: str = "queue"
+
+    @property
+    def can_restart_check(self) -> bool:
+        stopped = self.status == "failed" and self.failure_code in {
+            "formal_submission_check_timeout", "formal_submission_account_denied", FORMAL_SUBMISSION_RATE_LIMITED}
+        throttled = (self.submission_mode == "manual" and self.status in {"detail_pending", "check_pending"}
+                     and self.failure_code == FORMAL_SUBMISSION_RATE_LIMITED and self.retry_not_before is not None)
+        return ((stopped or throttled)
+                and self.submission_claimed_at is None and self.submit_http_status is None
+                and self.submit_response_json is None and self.confirmation_observed_at is None)
+
+    @property
+    def requires_resume(self) -> bool:
+        # A known refusal is eligible for a fresh check after cooldown. It
+        # must not outrank a newer peak or be mistaken for an outstanding POST.
+        return self.status in FORMAL_SUBMISSION_ACTIVE_STATUSES and not self.can_restart_check
+
+    def check_due(self, observed_at: datetime) -> bool:
+        return (self.can_restart_check and observed_at >= datetime.fromisoformat(self.updated_at)
+                and (self.retry_not_before is None or observed_at >= datetime.fromisoformat(self.retry_not_before)))
 
 
 def initialize_submission_schema(connection: sqlite3.Connection) -> None:
@@ -277,14 +298,14 @@ def create_formal_submission_attempt(
 
 
 def release_unposted_submission(connection: sqlite3.Connection, record: FormalSubmissionAttemptRecord) -> None:
-    """Release only an unposted ready reservation; never erase an external outcome."""
-    if record.status != "ready" or record.submission_claimed_at is not None:
+    """Release a ready or retryable reservation, never a possibly accepted submission."""
+    if not (record.status == "ready" or record.can_restart_check) or record.submission_claimed_at is not None:
         raise ValueError("formal_submission_reservation_not_releasable")
     cursor = connection.execute(
-        "DELETE FROM formal_submission_attempts WHERE task_id=? AND status='ready' AND updated_at=? "
+        "DELETE FROM formal_submission_attempts WHERE task_id=? AND status=? AND updated_at=? AND failure_code IS ? "
         "AND submission_claimed_at IS NULL AND submit_http_status IS NULL "
         "AND submit_response_json IS NULL AND confirmation_observed_at IS NULL",
-        (record.task_id, record.updated_at),
+        (record.task_id, record.status, record.updated_at, record.failure_code),
     )
     if cursor.rowcount != 1:
         raise ValueError("formal_submission_reservation_not_releasable")
@@ -604,7 +625,8 @@ def _validate_attempt(record: FormalSubmissionAttemptRecord) -> None:
             record.retry_not_before,
             "formal_submission_retry_not_before_invalid",
         )
-        if record.status not in {"detail_pending", "check_pending", "submission_unknown"}:
+        if (record.status not in {"detail_pending", "check_pending", "submission_unknown"}
+                and not record.can_restart_check):
             raise ValueError("formal_submission_state_invalid")
     if record.submission_claimed_at is not None:
         _timestamp(
@@ -640,6 +662,7 @@ def _validate_attempt(record: FormalSubmissionAttemptRecord) -> None:
     updated = _timestamp(record.updated_at, "formal_submission_updated_at_invalid")
     if updated < created:
         raise ValueError("formal_submission_updated_at_invalid")
+    cooling_down = record.failure_code == FORMAL_SUBMISSION_RATE_LIMITED and record.retry_not_before is not None
     if record.status == "detail_pending":
         if (
             record.check_attempt_count != 0
@@ -648,11 +671,11 @@ def _validate_attempt(record: FormalSubmissionAttemptRecord) -> None:
             or record.submit_http_status is not None
             or record.submit_response_json is not None
             or record.confirmation_observed_at is not None
-            or record.failure_code is not None
+            or (record.failure_code is not None and not cooling_down)
         ):
             raise ValueError("formal_submission_state_invalid")
     elif record.status == "check_pending":
-        if record.submission_claimed_at is not None or record.failure_code is not None:
+        if record.submission_claimed_at is not None or (record.failure_code is not None and not cooling_down):
             raise ValueError("formal_submission_state_invalid")
     elif record.status in {"ready", "ineligible"}:
         grade_rejected_before_check = (

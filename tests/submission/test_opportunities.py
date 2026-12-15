@@ -57,7 +57,9 @@ def test_independent_candidate_survives_while_high_correlation_peers_are_sequenc
 def test_missing_pair_and_missing_reference_sharpe_do_not_imply_permission():
     a, b = formula("a", 1.5), formula("b", 1.7)
     assert select_submission_opportunities((a,), (b,), (), curves("a")) == ()
-    assert select_submission_opportunities((a, b), (), (), curves("a")) == ()
+    assert select_submission_opportunities((a, b), (), (), curves("a")) == ("a",)
+    assert select_submission_opportunities((a, b), (), (), curves("a"),
+        lineage_roots={"a": "root", "b": "root"}) == ()
     assert select_submission_opportunities((b,), (), (reference("a", sharpe=None),), curves("a", "b")) == ()
 
 
@@ -123,6 +125,15 @@ def test_weaker_rung_waits_while_lineage_peak_is_still_optimizing():
     # b is qualified but still being optimized (protected): a stays in the
     # archive instead of being banked first through the ten-percent rule.
     assert select_submission_opportunities((a,), (b,), (), data, lineage_roots=roots) == ()
+
+
+def test_blocked_peak_does_not_promote_a_weaker_rung():
+    weak, peak = formula("weak", 1.5), formula("peak", 1.6)
+    protected = formula("protected", 1.7, "EXCELLENT")
+    assert select_submission_opportunities(
+        (weak, peak), (protected,), (), curves("weak", "peak", "protected"),
+        lineage_roots={"weak": "R", "peak": "R", "protected": "S"},
+    ) == ()
 
 
 def test_lineage_peak_is_the_highest_fitness_like_the_submission_order():

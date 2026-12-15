@@ -3,12 +3,12 @@ from __future__ import annotations
 import sqlite3
 import json
 from dataclasses import dataclass
+from datetime import datetime
 
 from execution.qualified_archive import consume_qualified_alpha_archive
 from execution.qualified_candidates import (
-    load_submittable_qualified_candidates, load_submission_opportunity_ids, shared_submission_plans,
+    load_submission_opportunity_ids, shared_submission_plans,
 )
-from persistence.qualified_archive import list_qualified_alpha_archive
 
 from persistence.backtests import (
     BacktestMutationRecord,
@@ -26,12 +26,11 @@ from persistence.submission_queue import (
     list_formal_submission_queue,
 )
 from persistence.submissions import (
-    FORMAL_SUBMISSION_ACTIVE_STATUSES,
     FormalSubmissionAttemptRecord,
     create_formal_submission_attempt,
     list_formal_submission_attempts,
     list_platform_submitted_alphas,
-    normalize_submitted_formula,
+    normalize_submitted_formula, release_unposted_submission,
 )
 from submission.formal import (
     BELOW_TARGET_GRADES,
@@ -140,33 +139,30 @@ def synchronize_submission_queue(
 def list_submission_candidates(
     connection: sqlite3.Connection, *, account_scope: str,
     source: str = "queue", run_id: str | None = None,
-    grade: str | None = None,
+    grade: str | None = None, observed_at: datetime | None = None,
 ) -> tuple[FormalSubmissionQueueRecord, ...]:
     if grade is not None and (source != "qualified_archive" or grade not in BELOW_TARGET_GRADES):
         raise ValueError("formal_submission_grade_filter_invalid")
-    if source == "queue":
-        queue = list_formal_submission_queue(connection, account_scope=account_scope, run_id=run_id)
-        if not queue:
-            return ()
-        by_task = {r.task_id: r for r in queue}
-        plan = load_submission_opportunity_ids(connection, account_scope=account_scope)
-        return tuple(by_task[task_id] for task_id in plan if task_id in by_task)
-    if source not in {"qualified_archive", "optimization"} or run_id is not None:
+    if source not in {"queue", "qualified_archive", "optimization"} or (run_id is not None and source != "queue"):
         raise ValueError("formal_submission_source_invalid")
-    parents = _parent_map(list_backtest_mutations(connection))
+    queued = {r.task_id: r for r in list_formal_submission_queue(
+        connection, account_scope=account_scope, run_id=run_id)} if source == "queue" else {}
+    if run_id is not None and not queued:
+        return ()
+    plan = load_submission_opportunity_ids(connection, account_scope=account_scope, source=source,
+        include_optimization=source == "optimization", observed_at=observed_at)
+    # Automatic runs can only take their own physical queue entries. A fresh
+    # manual command may also see a due check from its original source.
+    if run_id is not None:
+        return tuple(queued[key] for key in plan if key in queued)
+    parents = None
     candidates = []
-    if source == "optimization":
-        # Every checked formula still in research, not only frontier branches: a near-copy
-        # of another lineage is kept out of optimization but must stay submittable, or the
-        # best alpha of an idea can end up reachable from nowhere.
-        settled = ({record.task_id for record in list_qualified_alpha_archive(connection)}
-                   | {record.task_id for record in list_formal_submission_queue(connection, account_scope=account_scope)})
-        plan = load_submission_opportunity_ids(connection, account_scope=account_scope, include_optimization=True)
-        snapshots = tuple(_required_snapshot(connection, task_id) for task_id in plan if task_id not in settled)
-    else:
-        snapshots = load_submittable_qualified_candidates(connection, account_scope=account_scope)
-    for snapshot in snapshots:
-        if snapshot.task.account_scope != account_scope:
+    for task_id in plan:
+        if task_id in queued:
+            candidates.append(queued[task_id])
+            continue
+        snapshot = _required_snapshot(connection, task_id)
+        if source == "qualified_archive" and snapshot.result.grade not in BELOW_TARGET_GRADES:
             continue
         if grade is not None and snapshot.result.grade != grade:
             continue
@@ -175,6 +171,8 @@ def list_submission_candidates(
         if link is None:
             raise ValueError("formal_submission_queue_run_link_missing")
         assert task.finished_at is not None
+        if parents is None:
+            parents = _parent_map(list_backtest_mutations(connection))
         candidates.append(FormalSubmissionQueueRecord(
             task_id=task.task_id, account_scope=account_scope, run_id=link.run_id,
             cycle_number=link.cycle_number, family_root_task_id=_family_root_task_id(task.task_id, parents),
@@ -188,6 +186,14 @@ def list_submission_candidates(
 RANKED_OPTIMIZATION_MINIMUM_GRADE = "EXCELLENT"
 
 
+def in_ranked_scope(grade: str | None, source: str, minimum_grade: str) -> bool:
+    if minimum_grade not in RANKED_GRADES:
+        raise ValueError("formal_submission_grade_filter_invalid")
+    return (grade in RANKED_GRADES and RANKED_GRADES.index(grade) <= RANKED_GRADES.index(minimum_grade)
+            and (source != "optimization" or RANKED_GRADES.index(grade)
+                 <= RANKED_GRADES.index(RANKED_OPTIMIZATION_MINIMUM_GRADE)))
+
+
 @dataclass(frozen=True, slots=True)
 class RankedSubmissionCandidate:
     record: FormalSubmissionQueueRecord
@@ -197,6 +203,7 @@ class RankedSubmissionCandidate:
 
 def list_ranked_submission_candidates(
     connection: sqlite3.Connection, *, account_scope: str, minimum_grade: str = "GOOD",
+    observed_at: datetime | None = None,
 ) -> tuple[RankedSubmissionCandidate, ...]:
     """Every currently submittable formula at or above minimum_grade, best first.
 
@@ -207,25 +214,24 @@ def list_ranked_submission_candidates(
     """
     if minimum_grade not in RANKED_GRADES:
         raise ValueError("formal_submission_grade_filter_invalid")
-    allowed = set(RANKED_GRADES[:RANKED_GRADES.index(minimum_grade) + 1])
-    optimization_allowed = allowed & set(RANKED_GRADES[:RANKED_GRADES.index(RANKED_OPTIMIZATION_MINIMUM_GRADE) + 1])
     found: dict[str, RankedSubmissionCandidate] = {}
     with shared_submission_plans():
-        plan = load_submission_opportunity_ids(connection, account_scope=account_scope, include_optimization=True)
-        for source, grades in (("queue", allowed), ("qualified_archive", allowed),
-                               ("optimization", optimization_allowed)):
-            for record in list_submission_candidates(connection, account_scope=account_scope, source=source):
+        plan = load_submission_opportunity_ids(connection, account_scope=account_scope,
+                                               include_optimization=True, observed_at=observed_at)
+        for source in ("queue", "qualified_archive", "optimization"):
+            for record in list_submission_candidates(connection, account_scope=account_scope, source=source,
+                                                     observed_at=observed_at):
                 if record.task_id in found:
                     continue
                 result = _required_snapshot(connection, record.task_id).result
-                if result is not None and result.grade in grades:
+                if result is not None and in_ranked_scope(result.grade, source, minimum_grade):
                     found[record.task_id] = RankedSubmissionCandidate(record, source, result.grade)
     # A source can narrow the combined plan, never reorder it or restore an excluded peer.
     return tuple(found[task_id] for task_id in plan if task_id in found)
 
 
 def require_selected_submission(connection: sqlite3.Connection, *, account_scope: str, task_id: str,
-                                source: str = "optimization") -> None:
+                                source: str = "optimization", observed_at: datetime | None = None) -> None:
     """Validate the exact manual selection, including a resumable attempt, without writes."""
     snapshot = get_backtest_task(connection, task_id)
     if snapshot is None or snapshot.task.account_scope != account_scope:
@@ -235,15 +241,15 @@ def require_selected_submission(connection: sqlite3.Connection, *, account_scope
     if source == "optimization":
         require_optimization_submission_storage(connection)
     attempts = list_formal_submission_attempts(connection, account_scope=account_scope)
-    active = tuple(item for item in attempts if item.status in FORMAL_SUBMISSION_ACTIVE_STATUSES)
+    active = tuple(item for item in attempts if item.requires_resume)
     if any(item.task_id != task_id or item.source != source or item.submission_mode != "manual" for item in active):
         raise ValueError("formal_submission_other_attempt_active")
     if active:
         return
-    if any(item.task_id == task_id for item in attempts):
+    if any(item.task_id == task_id and not item.can_restart_check for item in attempts):
         raise ValueError("formal_submission_already_attempted")
     if task_id not in {item.task_id for item in list_submission_candidates(
-        connection, account_scope=account_scope, source=source,
+        connection, account_scope=account_scope, source=source, observed_at=observed_at,
     )}:
         raise ValueError("formal_submission_candidate_unavailable")
 
@@ -256,6 +262,7 @@ def claim_next_submission_queue_item(
     submission_mode: str,
     run_id: str | None = None,
     allowed_task_ids: frozenset[str] | None = None,
+    restart_ids: frozenset[str] = frozenset(),
     source: str = "queue",
 ) -> FormalSubmissionAttemptRecord | None:
     if source != "queue" and submission_mode != "manual":
@@ -266,7 +273,7 @@ def claim_next_submission_queue_item(
         connection,
         account_scope=account_scope,
         run_id=run_id,
-        source=source,
+        source=source, observed_at=datetime.fromisoformat(observed_at),
     )
     if allowed_task_ids is not None:
         if not isinstance(allowed_task_ids, frozenset) or any(
@@ -284,50 +291,25 @@ def claim_next_submission_queue_item(
             account_scope=account_scope,
         )
     }
-    attempts = list_formal_submission_attempts(connection)
-    attempt_snapshots = tuple(
-        (attempt, _required_snapshot(connection, attempt.task_id))
-        for attempt in attempts
-    )
-    active = tuple(
-        attempt
-        for attempt, snapshot in attempt_snapshots
-        if attempt.status in FORMAL_SUBMISSION_ACTIVE_STATUSES
-        and snapshot.task.account_scope == account_scope
-    )
-    if active:
+    attempts = {a.task_id: a for a in list_formal_submission_attempts(connection, account_scope=account_scope)}
+    if any(a.requires_resume for a in attempts.values()):
         raise ValueError("formal_submission_active_attempt_exists")
-    consumed_formulas = {
-        normalize_submitted_formula(snapshot.task.formula)
-        for _attempt, snapshot in attempt_snapshots
-        if snapshot.task.account_scope == account_scope
-    }
-    attempted_task_ids = {attempt.task_id for attempt in attempts}
 
-    queue_record = None
-    for record in queue:
-        snapshot = _required_snapshot(connection, record.task_id)
-        if (
-            record.task_id in attempted_task_ids
-            or record.normalized_formula in consumed_formulas
-        ):
-            if source == "queue":
-                delete_formal_submission_queue_item(connection, record.task_id)
+    # The planner already excludes consumed formulas and submitted aliases.
+    # Do not clear other attempts while scanning or before authentication.
+    for queue_record in queue:
+        if queue_record.normalized_formula in submitted_formulas:
             continue
-        if source == "queue" and not submission_queue_eligible(snapshot):
-            delete_formal_submission_queue_item(connection, record.task_id)
+        if source == "queue" and not submission_queue_eligible(_required_snapshot(connection, queue_record.task_id)):
             continue
-        assert snapshot.result is not None
-        assert snapshot.task.platform_alpha_id is not None
-        assert snapshot.task.finished_at is not None
-        if record.normalized_formula in submitted_formulas:
-            if source == "queue":
-                delete_formal_submission_queue_item(connection, record.task_id)
-            continue
-        # Keep checking stale entries, but preserve the planner's first authorized choice.
-        if queue_record is None:
-            queue_record = record
-    if queue_record is None:
+        previous = attempts.get(queue_record.task_id)
+        if previous is not None:
+            if (submission_mode != "manual" or previous.source != source or previous.task_id not in restart_ids
+                    or not previous.check_due(datetime.fromisoformat(observed_at))):
+                continue
+            release_unposted_submission(connection, previous)
+        break
+    else:
         return None
     attempt = create_formal_submission_attempt(
         connection,
@@ -352,7 +334,7 @@ def claim_next_submission_queue_item(
             updated_at=observed_at,
         ),
     )
-    if source == "queue":
+    if source == "queue" and previous is None:
         delete_formal_submission_queue_item(connection, queue_record.task_id)
     consume_qualified_alpha_archive(connection, task_id=queue_record.task_id)
     return attempt

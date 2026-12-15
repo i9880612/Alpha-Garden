@@ -27,6 +27,7 @@ def select_submission_opportunities(
     *, correlations: PnlCorrelations | None = None,
     lineage_roots: dict[str, str] | None = None,
     submitted: tuple[BacktestSnapshot, ...] = (),
+    pending: tuple[BacktestSnapshot, ...] = (),
 ) -> tuple[str, ...]:
     """Return independent next steps; recompute after each confirmed submission.
 
@@ -49,7 +50,7 @@ def select_submission_opportunities(
     future peaks. A strictly better descendant still supersedes a submitted peak.
     """
     correlations = correlations or PnlCorrelations(series)
-    by_id = {s.task.task_id: s for s in (*candidates, *protected, *submitted)}
+    by_id = {s.task.task_id: s for s in (*candidates, *protected, *submitted, *pending)}
     # Annual stability is fixed for this plan, even when evaluating many pairs.
     priorities = {task_id: submission_order_key(s) for task_id, s in by_id.items() if s.result is not None}
 
@@ -75,7 +76,7 @@ def select_submission_opportunities(
         task_id = snapshot.task.task_id
         if task_id not in protected_states:
             protected_states[task_id] = assess_seed_correlation(
-                snapshot, references, series, correlations=correlations).state
+                snapshot, references, series, correlations=correlations, require_candidate_curve=True).state
         return protected_states[task_id]
 
     # A lineage only ever submits its best formula that the submitted alphas do not
@@ -83,7 +84,7 @@ def select_submission_opportunities(
     # needs to make way for it.
     protected_peaks = protected
     if lineage_roots is not None:
-        submitted_ids = {snapshot.task.task_id for snapshot in submitted}
+        held_ids = {s.task.task_id for s in (*submitted, *pending)}
         best: dict[str, BacktestSnapshot] = {}
         for task_id in sorted(priorities, key=priorities.get):
             snapshot = by_id[task_id]
@@ -92,10 +93,13 @@ def select_submission_opportunities(
             root = lineage_roots.get(task_id, task_id)
             if root in best:
                 continue
-            if task_id in submitted_ids or reference_state(snapshot) != "failed":
+            if task_id in held_ids or reference_state(snapshot) != "failed":
                 best[root] = snapshot
         contenders = {snapshot.task.task_id for snapshot in best.values()}
         protected_peaks = tuple(s for s in protected if s.task.task_id in contenders)
+
+        # A temporarily blocked peak cannot hand its place to a weaker rung.
+        candidates = tuple(s for s in candidates if s.task.task_id in contenders)
 
     def preserves(candidate, other):
         # A weaker formula, sibling or non-peak never holds back a stronger one.
@@ -114,25 +118,6 @@ def select_submission_opportunities(
     eligible = [s for s in eligible if all(other.task.task_id == s.task.task_id
                 or correlation(s.task.task_id, other.task.task_id) is not None for other in eligible)]
     result = []
-    if lineage_roots:
-        # Peak over candidates, protected, and already submitted: a weaker rung
-        # waits in the archive while a better formula of the same lineage is
-        # still being optimized, and stays suppressed after the peak is
-        # submitted, instead of being banked through the ten-percent rule.
-        # A strictly better descendant still supersedes a submitted peak.
-        pool = {snapshot.task.task_id: snapshot
-                for snapshot in (*eligible, *protected, *submitted)
-                if snapshot.task.task_id in submitted_ids or reference_state(snapshot) != "failed"}
-        peaks: dict[str, BacktestSnapshot] = {}
-        for task_id, snapshot in pool.items():
-            if snapshot.result is None or snapshot.result.grade not in RANKED_GRADES:
-                continue  # Unknown quality never suppresses a qualified candidate.
-            root = lineage_roots.get(task_id, task_id)
-            incumbent = peaks.get(root)
-            if incumbent is None or priorities[task_id] < priorities[incumbent.task.task_id]:
-                peaks[root] = snapshot
-        peak_ids = {snapshot.task.task_id for snapshot in peaks.values()}
-        eligible = [snapshot for snapshot in eligible if snapshot.task.task_id in peak_ids]
     while eligible:
         def order(s):
             blocked = sum(other.task.task_id != s.task.task_id and after(other, s) != "passed"

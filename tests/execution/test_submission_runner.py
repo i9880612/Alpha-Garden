@@ -166,6 +166,203 @@ class SubmissionClient:
 
 
 class SubmissionQueueRunnerTests(unittest.TestCase):
+    def test_ranked_timeout_keeps_peak_and_continues_other_lineages(self):
+        from execution.submission_runner import submit_ranked_alphas
+        from execution.submission_queue import list_submission_candidates
+        ids, formulas = self._completed_run(("rank(close)", "rank(open)", "rank(volume)"),
+            sharpes=(1.5, 1.7, 1.4), lineage=(1, 0), max_pending_seconds=15)
+        with open_database(self.database_path) as connection:
+            weak, peak, other = [get_backtest_task(connection, key).task.platform_alpha_id for key in ids]
+
+        class Waiting(SubmissionClient):
+            def fetch_formal_submission_check(self, *, platform_alpha_id):
+                if platform_alpha_id == peak:
+                    return FormalCheckObservation(None, 600)
+                return super().fetch_formal_submission_check(platform_alpha_id=platform_alpha_id)
+
+        clock = FakeTime("2026-09-04T01:00:00+00:00")
+        client = Waiting(formulas)
+        submit_ranked_alphas(self.database_path, self.environment_path, max_submissions=2,
+            clock=clock.now, waiter=clock.wait, client_factory=lambda _: client)
+        self.assertEqual(client.posted_ids, [other])
+        self._submit(client, clock)
+        self.assertNotIn(weak, client.posted_ids)
+        clock.wait(600)
+        with open_database(self.database_path) as connection:
+            self.assertEqual([r.task_id for r in list_submission_candidates(
+                connection, account_scope="group-account", observed_at=clock.now())], [ids[1]])
+        recovered = SubmissionClient(formulas)
+        self._submit(recovered, clock)
+        self.assertEqual(recovered.posted_ids, [peak])
+
+    def test_recheck_only_consumes_the_authenticated_selection(self):
+        _, formulas = self._completed_run(("rank(close)", "rank(open)"), max_pending_seconds=15)
+        clock = FakeTime("2026-09-04T01:00:00+00:00")
+
+        class Waiting(SubmissionClient):
+            def fetch_formal_submission_check(self, *, platform_alpha_id):
+                return FormalCheckObservation(None, 600)
+
+        class Offline(SubmissionClient):
+            def authenticate(self):
+                raise WorldQuantRequestError("worldquant_authentication_refused",
+                    status_code=403, retryable=False, outcome_unknown=False)
+
+        self.assertEqual(self._submit(Waiting(formulas), clock).failed_count, 2)
+        clock.wait(660)
+        with open_database(self.database_path) as connection:
+            before = list_formal_submission_attempts(connection)
+        with self.assertRaises(WorldQuantRequestError):
+            self._submit(Offline(formulas), clock, max_submissions=1)
+        with open_database(self.database_path) as connection:
+            self.assertEqual(list_formal_submission_attempts(connection), before)
+            self.assertEqual(list_formal_submission_queue(connection), ())
+        output = io.StringIO()
+        with redirect_stdout(output), run_progress_console():
+            result = self._submit(SubmissionClient(formulas), clock, max_submissions=1)
+        self.assertIn("已交1 未过0 失败0", output.getvalue())
+        self.assertEqual((result.submitted_count, result.failed_count, result.remaining_queue_count), (1, 0, 1))
+        with open_database(self.database_path) as connection:
+            after = list_formal_submission_attempts(connection)
+            self.assertEqual(len(set(after) & set(before)), 1)
+
+    def test_timed_out_good_is_recheckable_by_original_console_selection_only(self):
+        from execution.console import ConsolePaths, ConsoleReader
+        from execution.submission_queue import list_ranked_submission_candidates
+        ids, formulas = self._completed_run(("rank(close)",), grades=("GOOD",), max_pending_seconds=15)
+        clock = FakeTime("2026-09-04T01:00:00+00:00")
+
+        class Good(SubmissionClient):
+            def fetch_alpha_detail(self, *, platform_alpha_id):
+                detail = super().fetch_alpha_detail(platform_alpha_id=platform_alpha_id)
+                return replace(detail, payload={**detail.payload, "grade": "GOOD"})
+
+        class Waiting(Good):
+            def fetch_formal_submission_check(self, *, platform_alpha_id):
+                return FormalCheckObservation(None, 600)
+
+        selection = dict(source="optimization", selected_task_id=ids[0], max_submissions=1)
+        self.assertEqual(self._submit(Waiting(formulas), clock, **selection).failed_count, 1)
+        clock.wait(660)
+        reader = ConsoleReader(ConsolePaths(self.database_path, POLICY_PATH,
+                               POLICY_PATH.with_name("run.default.json"), self.environment_path))
+        [row] = reader.formulas(category="optimization")["items"]
+        self.assertEqual(row["full_check"], "pending")
+        self.assertTrue(row["can_retry_submission"])
+        reader.require_selected_submission(ids[0])
+        with open_database(self.database_path) as connection:
+            self.assertEqual(list_ranked_submission_candidates(connection, account_scope="group-account"), ())
+            self.assertEqual(get_formal_submission_attempt(connection, ids[0]).status, "failed")
+        self.assertEqual(self._submit(Good(formulas), clock, **selection).submitted_count, 1)
+
+    def test_post_throttle_stops_account_until_retry_and_requires_another_check(self):
+        _, formulas = self._completed_run(("rank(close)", "rank(open)"), max_pending_seconds=300)
+        clock = FakeTime("2026-09-04T01:00:00+00:00")
+        events = []
+
+        class LimitedClient(SubmissionClient):
+            def fetch_formal_submission_check(self, *, platform_alpha_id):
+                events.append(("check", clock.now()))
+                return super().fetch_formal_submission_check(platform_alpha_id=platform_alpha_id)
+
+            def submit_formal_alpha(self, *, platform_alpha_id):
+                events.append(("post", clock.now()))
+                if len(events) == 2:
+                    raise WorldQuantRequestError("worldquant_formal_submission_http_error",
+                        status_code=429, retryable=True, outcome_unknown=False, retry_after_seconds=120)
+                return super().submit_formal_alpha(platform_alpha_id=platform_alpha_id)
+
+        result = self._submit(LimitedClient(formulas), clock)
+        self.assertEqual(result.submitted_count, 2)
+        self.assertEqual(events[2][0], "check")
+        self.assertGreaterEqual((events[2][1] - events[1][1]).total_seconds(), 120)
+
+    def test_post_permission_error_does_not_consume_queue(self):
+        _, formulas = self._completed_run(("rank(close)", "rank(open)"))
+
+        class Denied(SubmissionClient):
+            def submit_formal_alpha(self, *, platform_alpha_id):
+                raise WorldQuantRequestError("worldquant_formal_submission_http_error",
+                    status_code=403, retryable=False, outcome_unknown=False)
+
+        with self.assertRaises(WorldQuantRequestError):
+            self._submit(Denied(formulas), FakeTime("2026-09-04T01:00:00+00:00"))
+        with open_database(self.database_path) as connection:
+            self.assertEqual(len(list_formal_submission_queue(connection)), 1)
+            self.assertEqual(list_formal_submission_attempts(connection)[0].status, "check_pending")
+
+    def test_interrupted_post_rate_limit_survives_new_client_and_original_deadline(self):
+        _, formulas = self._completed_run(("rank(close)", "rank(open)"), max_pending_seconds=30)
+        clock = FakeTime("2026-09-04T01:00:00+00:00")
+
+        class Limited(SubmissionClient):
+            def submit_formal_alpha(self, *, platform_alpha_id):
+                raise WorldQuantRequestError("worldquant_formal_submission_http_error", status_code=429,
+                    retryable=True, outcome_unknown=False, retry_after_seconds=120)
+
+        with self.assertRaises(WorldQuantRequestError):
+            self._submit(Limited(formulas), clock)
+        client = SubmissionClient(formulas)
+        clock.wait(40)
+        with self.assertRaises(WorldQuantRequestError) as caught:
+            self._submit(client, clock)
+        self.assertEqual(caught.exception.retry_after_seconds, 80)
+        self.assertEqual(client.calls, [])
+        clock.wait(80)
+        from execution.submission_runner import submit_ranked_alphas
+        result = submit_ranked_alphas(self.database_path, self.environment_path, max_submissions=2,
+            clock=clock.now, waiter=clock.wait, client_factory=lambda _: client)
+        self.assertEqual(result.submitted_count, 2)
+        self.assertEqual(len(set(client.posted_ids)), 2)
+
+    def test_formal_check_429_without_header_waits_one_minute(self):
+        _, formulas = self._completed_run(("rank(close)",), max_pending_seconds=180)
+        clock = FakeTime("2026-09-04T01:00:00+00:00")
+        times = []
+
+        class Limited(SubmissionClient):
+            def fetch_formal_submission_check(self, *, platform_alpha_id):
+                times.append(clock.now())
+                if len(times) == 1:
+                    raise WorldQuantRequestError("worldquant_formal_check_http_error",
+                        status_code=429, retryable=True, outcome_unknown=False)
+                return super().fetch_formal_submission_check(platform_alpha_id=platform_alpha_id)
+
+        self.assertEqual(self._submit(Limited(formulas), clock).submitted_count, 1)
+        self.assertGreaterEqual((times[1] - times[0]).total_seconds(), 60)
+
+    def test_ranked_resumes_lone_unknown_without_reposting(self):
+        from execution.submission_runner import submit_ranked_alphas
+        _, formulas = self._completed_run(("rank(close)",), max_pending_seconds=10)
+        time = FakeTime("2026-09-04T01:00:00+00:00")
+        client = SubmissionClient(formulas, unknown_post_ids=frozenset(formulas))
+        self.assertEqual(self._submit(client, time).unresolved_count, 1)
+
+        def resume():
+            return submit_ranked_alphas(self.database_path, self.environment_path,
+                max_submissions=1, clock=time.now, waiter=time.wait, client_factory=lambda _: client)
+
+        self.assertFalse(resume().completed)
+        client.unknown_post_ids = frozenset()
+        self.assertEqual(resume().submitted_count, 1)
+        self.assertEqual(len(client.posted_ids), 1)
+
+    def test_post_free_timeout_gets_a_fresh_check_on_a_later_command(self):
+        _, formulas = self._completed_run(("rank(close)",), max_pending_seconds=15)
+        clock = FakeTime("2026-09-04T01:00:00+00:00")
+
+        class Pending(SubmissionClient):
+            def fetch_formal_submission_check(self, *, platform_alpha_id):
+                return FormalCheckObservation(None, 600)
+
+        self.assertEqual(self._submit(Pending(formulas), clock).failed_count, 1)
+        client = SubmissionClient(formulas)
+        self._submit(client, clock)
+        self.assertEqual(client.calls, [])
+        clock.wait(600)
+        self.assertEqual(self._submit(client, clock).submitted_count, 1)
+        self.assertEqual([name for name, _ in client.calls][:4], ["authenticate", "detail", "check", "post"])
+
     def test_peak_only_selection_holds_weaker_rungs_while_peak_optimizes(self):
         import math
         from execution.qualified_archive import synchronize_qualified_alpha_archive

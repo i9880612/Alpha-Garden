@@ -8,7 +8,7 @@ export interface Formula {
   backtest_failed_checks?: { name: string; actual: number | null; threshold: number | null }[];
   attempts_used?: number; attempts_remaining?: number; parent_alpha_id?: string | null; parent_task_id?: string | null;
   run_id?: string | null; cycle_number?: number; finished_at?: string | null; date_submitted?: string;
-  failure_code?: string | null; can_submit?: boolean;
+  failure_code?: string | null; can_submit?: boolean; can_retry_submission?: boolean;
 }
 export interface Run {
   run_id: string; status: string; current_cycle: number; max_cycles: number; max_backtests: number;

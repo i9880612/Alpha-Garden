@@ -7,9 +7,11 @@ from pathlib import Path
 
 from learning.seed_correlation import assess_seed_correlation
 from persistence.backtests import get_backtest_task
-from persistence.pnl import list_pnl_series
+from persistence.pnl import list_pnl_series, pnl_capture_states
 from persistence.database import open_database
-from persistence.submission_checks import SubmissionCheckRecord, get_submission_check, save_submission_check
+from persistence.submission_checks import (
+    SubmissionCheckRecord, get_submission_check, list_deferred_checks, save_submission_check,
+)
 from persistence.submissions import (
     canonical_submission_json, get_formal_submission_attempt,
     list_platform_submitted_alphas, normalize_submitted_formula,
@@ -31,16 +33,41 @@ def remaining_submission_check_seconds(connection, snapshot, observed_at: str, *
         return None
     if get_formal_submission_attempt(connection, snapshot.task.task_id) is not None:
         return None
-    formula = normalize_submitted_formula(snapshot.task.formula)
-    if any(item.normalized_formula == formula or item.platform_alpha_id == snapshot.task.platform_alpha_id
-           for item in list_platform_submitted_alphas(connection, account_scope=snapshot.task.account_scope)):
+    references = list_platform_submitted_alphas(connection, account_scope=snapshot.task.account_scope)
+    if _already_submitted(snapshot, references):
         return None
     saved = get_submission_check(connection, snapshot.task.task_id)
     if saved is None:
         return 0.0
-    if LOCAL_SUBMISSION_CHECKS and _is_local_record(saved):
-        # A local check needs no platform read; one waiting for a curve is rechecked on
-        # the deferred path and never holds the batch back.
+    captured = _captured_curves(connection, snapshot.task.account_scope, (saved,))
+    return _check_delay(saved, observed_at, include_deferred, captured, references)
+
+
+def _already_submitted(snapshot, references):
+    formula = normalize_submitted_formula(snapshot.task.formula)
+    return any(item.normalized_formula == formula or item.platform_alpha_id == snapshot.task.platform_alpha_id
+               for item in references)
+
+
+def _captured_curves(connection, account_scope, checks):
+    missing = frozenset(alpha for check in checks for alpha in (check.local_payload or {}).get("missing_curves", ()))
+    if not missing:
+        return frozenset()
+    states = pnl_capture_states(connection, account_scope=account_scope, platform_alpha_ids=missing)
+    return frozenset(alpha for alpha, (captured, _) in states.items() if captured)
+
+
+def _check_delay(saved: SubmissionCheckRecord, observed_at: str, include_deferred: bool,
+                 captured: frozenset[str], references) -> float | None:
+    local = saved.local_payload
+    if LOCAL_SUBMISSION_CHECKS and local is not None:
+        missing = local.get("missing_curves")
+        if missing is not None and not captured.isdisjoint(missing):
+            return 0.0
+        if missing is not None and saved.retry_not_before is None and any(
+                datetime.fromisoformat(saved.observed_at) < datetime.fromisoformat(ref.observed_at)
+                <= datetime.fromisoformat(observed_at) for ref in references):
+            return 0.0
         if saved.retry_not_before is None or not include_deferred:
             return None
         return max(0.0, (datetime.fromisoformat(saved.retry_not_before)
@@ -156,7 +183,7 @@ def _check_locally(database_path, snapshot, *, attempts: int, observed_at: str, 
         references = list_platform_submitted_alphas(connection, account_scope=task.account_scope)
         series = list_pnl_series(connection, account_scope=task.account_scope, platform_alpha_ids=frozenset(
             [task.platform_alpha_id, *(ref.platform_alpha_id for ref in references)]))
-    correlation = assess_seed_correlation(snapshot, references, series)
+    correlation = assess_seed_correlation(snapshot, references, series, require_candidate_curve=True)
     sc_result = {"passed": "PASS", "failed": "FAIL"}.get(correlation.state, "PENDING")
     checks = [{"name": check.name, "result": check.status.strip().upper()}
               for check in snapshot.result.checks if check.name != "SELF_CORRELATION"]
@@ -167,8 +194,12 @@ def _check_locally(database_path, snapshot, *, attempts: int, observed_at: str, 
     payload = {"source": "local", "is": {"checks": sorted([*checks, sc_check], key=lambda item: item["name"])}}
     assessment = assess_formal_check_payload(payload)
     pending = assessment.state == "pending"
-    retry_at = ((datetime.fromisoformat(observed_at) + timedelta(seconds=LOCAL_CHECK_RETRY_SECONDS)).isoformat()
-                if pending else None)
+    if pending:
+        required = {task.platform_alpha_id, *(r.platform_alpha_id for r in references)}
+        payload["missing_curves"] = sorted(required - {s.platform_alpha_id for s in series if s.points})
+    retry_at = ((datetime.fromisoformat(observed_at)
+                 + timedelta(seconds=LOCAL_CHECK_RETRY_SECONDS * attempts)).isoformat()
+                if pending and attempts < MAX_SUBMISSION_CHECK_ATTEMPTS else None)
     record = SubmissionCheckRecord(task.task_id, observed_at, canonical_submission_json(payload), None,
                                    attempts, retry_at)
     with open_database(database_path) as connection:
@@ -179,7 +210,7 @@ def _check_locally(database_path, snapshot, *, attempts: int, observed_at: str, 
     compared = f"本地比对 {correlation.compared} 条已提交公式" if references else "尚无已提交公式"
     label = {"passed": f"通过（{compared}）", "failed": f"自相关未通过（{compared}，最高 {correlation.maximum:.2f}），不入队"
              if correlation.maximum is not None else "未通过，不入队"}.get(
-        assessment.state, "待定（缺少收益曲线），稍后自动复查，不阻塞回测")
+        assessment.state, "待定，等待补充证据，不阻塞回测")
     if assessment.state == "failed" and "SELF_CORRELATION" not in assessment.failed_checks:
         label = "未通过，不入队"
     if assessment.state == "passed" and snapshot.result is not None:
@@ -192,32 +223,21 @@ def _check_locally(database_path, snapshot, *, attempts: int, observed_at: str, 
         "%s入队检查 %s：%s", "旧" if recovered else "本批", task.platform_alpha_id, label)
 
 
-def _is_local_record(record: SubmissionCheckRecord) -> bool:
-    if not record.payload_json:
-        return False
-    payload = json.loads(record.payload_json)
-    return isinstance(payload, dict) and payload.get("source") == "local"
-
-
 def next_deferred_submission_check(connection, *, account_scope: str, observed_at: str) -> tuple[str, float] | None:
-    """Select saved retryable work and its delay without changing any evidence."""
-    rows = connection.execute(
-        "SELECT c.task_id FROM submission_checks c JOIN backtest_tasks t ON t.task_id=c.task_id "
-        "LEFT JOIN automated_run_backtests b ON b.task_id=c.task_id "
-        "LEFT JOIN automated_runs r ON r.run_id=b.run_id "
-        "WHERE t.account_scope=? AND t.status='completed' AND r.self_correlation_plan_json IS NULL "
-        "AND (c.attempt_count>=? OR json_extract(c.payload_json, '$.source')='local') "
-        "ORDER BY c.observed_at, c.task_id", (account_scope, MAX_SUBMISSION_CHECK_ATTEMPTS),
-    ).fetchall()
-    selected = None
-    for row in rows:
-        snapshot = get_backtest_task(connection, row["task_id"])
-        delay = remaining_submission_check_seconds(connection, snapshot, observed_at, include_deferred=True)
-        if delay is not None and (selected is None or delay < selected[1]):
-            selected = (row["task_id"], delay)
-            if delay == 0:
-                break
-    return selected
+    """Evaluate all pending timers against the same evidence, load results only for eligible work."""
+    checks = list_deferred_checks(connection, account_scope=account_scope,
+                                  platform_attempt_limit=MAX_SUBMISSION_CHECK_ATTEMPTS)
+    if not checks:
+        return None
+    references = list_platform_submitted_alphas(connection, account_scope=account_scope)
+    captured = _captured_curves(connection, account_scope, checks)
+    due = [(check.task_id, delay) for check in checks
+           if (delay := _check_delay(check, observed_at, True, captured, references)) is not None]
+    for task_id, delay in sorted(due, key=lambda item: item[1]):
+        snapshot = get_backtest_task(connection, task_id)
+        if local_formal_submission_eligible(snapshot) and not _already_submitted(snapshot, references):
+            return task_id, delay
+    return None
 
 
 def advance_deferred_submission_check(database_path, client, *, account_scope: str, observed_at: str) -> bool:

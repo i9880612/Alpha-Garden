@@ -33,7 +33,7 @@ def test_ranked_candidates_mix_sources_best_first_with_floors():
     plan = ("spectacular", "excellent_opt", "excellent_archived", "good_opt", "good_high", "good_low", "average")
     with patch.object(submission_queue, "load_submission_opportunity_ids", return_value=plan), \
             patch.object(submission_queue, "list_submission_candidates",
-                         side_effect=lambda connection, *, account_scope, source: tuple(map(_record, by_source[source]))), \
+                         side_effect=lambda connection, *, account_scope, source, observed_at: tuple(map(_record, by_source[source]))), \
             patch.object(submission_queue, "_required_snapshot", side_effect=lambda connection, task_id: snapshots[task_id]):
         ranked = list_ranked_submission_candidates(None, account_scope="a")
         strict = list_ranked_submission_candidates(None, account_scope="a", minimum_grade="EXCELLENT")

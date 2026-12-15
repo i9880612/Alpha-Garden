@@ -6,12 +6,15 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 
 from learning.action_effects import ExplicitSelfCorrelationEvidence
+from learning.pnl import PnlCorrelations
+from learning.seed_correlation import assess_seed_correlation
 from worldquant.backtests import STANDARD_NON_SC_CHECK_NAMES
 from learning.self_correlation import (
     SelfCorrelationCheckEvidence, SelfCorrelationReference,
     assess_self_correlation_peers, select_self_correlation_reference,
 )
 from persistence.backtests import BacktestSnapshot
+from persistence.pnl import list_pnl_series
 from persistence.submission_checks import list_submission_checks
 from persistence.submissions import list_formal_submission_attempts, PlatformSubmittedAlphaRecord
 from submission.formal import FormalCheckAssessment, assess_formal_check_payload
@@ -25,6 +28,7 @@ class RecordedSubmissionCheck:
     assessment: FormalCheckAssessment
     peers: tuple[tuple[str, float], ...] | None
     repair_allowed: bool
+    local: bool = False
 
 
 def load_latest_submission_checks(
@@ -50,11 +54,13 @@ def load_latest_submission_checks(
             continue
         payload = json.loads(payload_json) if payload_json is not None else None
         assessment = assess_formal_check_payload(payload)
-        current = RecordedSubmissionCheck(task_id, timestamp, assessment, self_correlation_peers(payload),
-            assessment.state == "failed" and attempt_status in {None, "ineligible"})
+        local = attempt_status is None and isinstance(payload, dict) and payload.get("source") == "local"
+        current = RecordedSubmissionCheck(task_id, timestamp, assessment,
+            None if local else self_correlation_peers(payload),
+            assessment.state == "failed" and attempt_status in {None, "ineligible"}, local)
         if (previous is not None and time == datetime.fromisoformat(previous.observed_at)
-                and (current.assessment, current.peers, current.repair_allowed)
-                != (previous.assessment, previous.peers, previous.repair_allowed)):
+                and (current.assessment, current.peers, current.repair_allowed, current.local)
+                != (previous.assessment, previous.peers, previous.repair_allowed, previous.local)):
             current = RecordedSubmissionCheck(task_id, timestamp, assess_formal_check_payload(None), None, False)
         latest[task_id] = current
     return latest
@@ -65,20 +71,35 @@ def load_self_correlation_references(
     submitted_alphas: tuple[PlatformSubmittedAlphaRecord, ...], account_scope: str,
     observed_at: datetime,
 ) -> tuple[SelfCorrelationReference, ...]:
-    """Plan from recorded blockers only; never request a check or change facts."""
+    """Use platform detail or recompute complete local pairs at the planning cutoff."""
     submitted = tuple(ref for ref in submitted_alphas if ref.account_scope == account_scope
                       and datetime.fromisoformat(ref.observed_at) <= observed_at)
     if not submitted:
         return ()
     checks = load_latest_submission_checks(connection, account_scope=account_scope, observed_at=observed_at)
+    local_parents = {parent.task.task_id: parent.task.platform_alpha_id for parent in parents
+                     if parent.task.account_scope == account_scope and parent.task.platform_alpha_id
+                     and (check := checks.get(parent.task.task_id)) and check.local
+                     and check.assessment.failed_checks == ("SELF_CORRELATION",)}
+    if local_parents:
+        local_ids = set(local_parents.values()) | {ref.platform_alpha_id for ref in submitted}
+        series = tuple(row for row in list_pnl_series(connection, account_scope=account_scope,
+                       platform_alpha_ids=frozenset(local_ids))
+                       if datetime.fromisoformat(row.observed_at) <= observed_at)
+        correlations = PnlCorrelations(series)
     selected = []
     for parent in parents:
         if parent.task.account_scope != account_scope:
             continue
         check = checks.get(parent.task.task_id)
+        peers = check.peers if check is not None else None
+        if parent.task.task_id in local_parents:
+            local = assess_seed_correlation(parent, submitted, series, correlations=correlations)
+            if local.state == "failed" and local.compared == local.required:
+                peers = local.peers
         assessment = assess_self_correlation_peers(
             parent.result.sharpe if parent.result is not None else None,
-            check.peers if check is not None else None, submitted,
+            peers, submitted,
         )
         reference = None
         if check is not None and check.repair_allowed and assessment.state == "failed" and not assessment.unresolved_count:

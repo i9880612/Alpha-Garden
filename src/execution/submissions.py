@@ -32,6 +32,7 @@ from persistence.runs import (
 )
 from persistence.submissions import (
     FORMAL_SUBMISSION_ACTIVE_STATUSES,
+    FORMAL_SUBMISSION_RATE_LIMITED,
     FORMAL_SUBMISSION_UNRESOLVED_STATUSES,
     FormalSubmissionAttemptRecord,
     PlatformSubmittedAlphaRecord,
@@ -102,6 +103,7 @@ def advance_submission_queue(
     observed_at: str,
     authorized_task_ids: frozenset[str],
     allow_expired_confirmation: bool = False,
+    restart_ids: frozenset[str] = frozenset(),
     source: str = "queue",
 ) -> FormalSubmissionAdvance:
     return _advance_formal_submission_scope(
@@ -114,7 +116,7 @@ def advance_submission_queue(
         automated=False,
         authorized_task_ids=authorized_task_ids,
         allow_expired_confirmation=allow_expired_confirmation,
-        source=source,
+        restart_ids=restart_ids, source=source,
     )
 
 
@@ -124,6 +126,7 @@ def fail_unclaimed_automated_submission(
     *,
     observed_at: str,
     failure_code: str,
+    retry_not_before: str | None = None,
 ) -> FormalSubmissionAttemptRecord | None:
     with open_database(database_path) as connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -148,7 +151,7 @@ def fail_unclaimed_automated_submission(
         failed = replace(
             current,
             status="failed",
-            retry_not_before=None,
+            retry_not_before=retry_not_before,
             failure_code=failure_code,
             updated_at=observed_at,
         )
@@ -171,6 +174,7 @@ def _advance_formal_submission_scope(
     automated: bool,
     authorized_task_ids: frozenset[str] | None = None,
     allow_expired_confirmation: bool = False,
+    restart_ids: frozenset[str] = frozenset(),
     source: str = "queue",
 ) -> FormalSubmissionAdvance:
     if source not in {"queue", "qualified_archive", "optimization"} or (automated and source != "queue"):
@@ -209,6 +213,8 @@ def _advance_formal_submission_scope(
             )
             if attempt.status in FORMAL_SUBMISSION_ACTIVE_STATUSES
             and attempt.submission_mode == ("automatic" if automated else "manual")
+            and (attempt.requires_resume or (attempt.task_id in (authorized_task_ids or ())
+                                            and attempt.task_id not in restart_ids))
         )
         if len(active) > 1:
             raise ValueError("formal_submission_active_attempt_conflict")
@@ -219,13 +225,13 @@ def _advance_formal_submission_scope(
             if authorized_task_ids is not None and attempt.task_id not in authorized_task_ids:
                 raise ValueError("formal_submission_authority_scope_changed")
         else:
-            attempt = claim_next_submission_queue_item(
+            attempt = None if authorized_task_ids == frozenset() else claim_next_submission_queue_item(
                 connection,
                 account_scope=account_scope,
                 run_id=run.run_id if run is not None else None,
                 observed_at=observed_at,
                 submission_mode="automatic" if automated else "manual",
-                allowed_task_ids=authorized_task_ids,
+                allowed_task_ids=authorized_task_ids, restart_ids=restart_ids,
                 source=source,
             )
             if attempt is None:
@@ -245,6 +251,11 @@ def _advance_formal_submission_scope(
 
         source_run = run or _required_run(connection, attempt.run_id)
 
+    if attempt.failure_code == FORMAL_SUBMISSION_RATE_LIMITED and attempt.retry_not_before:
+        cooling = (_timestamp(attempt.retry_not_before) - observed).total_seconds()
+        if cooling > 0:
+            return _advance_result(source_run, attempt.cycle_number, action="formal_submission_retry_wait",
+                                   task_id=attempt.task_id, retry_after_seconds=cooling)
     remaining = None
     if attempt.status in {"detail_pending", "check_pending", "ready"}:
         snapshot = _required_snapshot(database_path, attempt.task_id)
@@ -286,7 +297,7 @@ def _advance_formal_submission_scope(
                     source_run, attempt.cycle_number, action="formal_submission_read_failed",
                     task_id=attempt.task_id, platform_request_performed=True,
                 )
-            if (not automated or not exc.retryable or exc.outcome_unknown
+            if (not automated or not exc.retryable or exc.outcome_unknown or exc.status_code in {401, 403, 429}
                     or exc.code.startswith("worldquant_authentication_")):
                 raise
             delay = max(60.0, exc.retry_after_seconds or 0.0)
@@ -451,6 +462,7 @@ def _advance_formal_detail(
             updated = replace(
                 current,
                 status="check_pending",
+                retry_not_before=None, failure_code=None,
                 updated_at=observed_at,
             )
             action = "formal_submission_detail_checked"
@@ -473,6 +485,7 @@ def _advance_formal_detail(
             updated = replace(
                 current,
                 status="submitted",
+                retry_not_before=None, failure_code=None,
                 confirmation_observed_at=observed_at,
                 updated_at=observed_at,
             )
@@ -567,6 +580,7 @@ def _advance_formal_check(
             updated = replace(
                 current,
                 status="ready",
+                failure_code=None,
                 check_attempt_count=current.check_attempt_count + 1,
                 check_payload_json=check_payload_json,
                 check_observed_at=observed_at,
@@ -598,6 +612,7 @@ def _advance_formal_check(
             )
             updated = replace(
                 current,
+                failure_code=None,
                 check_attempt_count=current.check_attempt_count + 1,
                 check_payload_json=check_payload_json,
                 check_observed_at=observed_at,
@@ -684,14 +699,7 @@ def _advance_formal_post(
                 save_submission_check(connection, SubmissionCheckRecord(
                     current.task_id, current.check_observed_at, current.check_payload_json, None,
                     previous_check.attempt_count + 1 if previous_check else 1))
-            release_unposted_submission(connection, current)
-            if current.source == "qualified_archive":
-                archive_qualified_alpha(connection, task_id=current.task_id, archived_at=observed_at)
-            elif current.source == "queue":
-                snapshot = get_backtest_task(connection, current.task_id)
-                create_formal_submission_queue_item(connection, FormalSubmissionQueueRecord(
-                    current.task_id, current_run.account_scope, current.run_id, current.cycle_number,
-                    current.family_root_task_id, normalize_submitted_formula(snapshot.task.formula), observed_at))
+            _restore_unposted_candidate(connection, current, observed_at=observed_at)
             logging.getLogger("execution.progress").info(
                 "正式提交：%s 本地相关性或改善机会待重新确认，暂缓提交；未发送提交请求。", current.task_id)
             return _advance_result(current_run, current.cycle_number,
@@ -732,28 +740,32 @@ def _advance_formal_post(
                     run, attempt.cycle_number, action="authentication_required",
                     task_id=attempt.task_id, platform_request_performed=True,
                 )
-            updated = replace(
-                current,
-                status="submission_unknown" if exc.outcome_unknown else "failed",
-                retry_not_before=(
-                    observed + timedelta(seconds=_request_retry_seconds(exc))
-                ).isoformat()
-                if exc.outcome_unknown
-                else None,
-                failure_code=(
-                    "formal_submission_outcome_unknown:"
-                    if exc.outcome_unknown
-                    else "formal_submission_rejected:"
+            # A definitive account refusal did not submit the alpha. Return it to
+            # the fresh-check gate before handing the fault to account-level pacing.
+            account_refused = not exc.outcome_unknown and exc.status_code in {401, 403, 429}
+            if account_refused:
+                updated = replace(current, status="check_pending", submission_claimed_at=None,
+                    failure_code=FORMAL_SUBMISSION_RATE_LIMITED if exc.status_code == 429 else None,
+                    retry_not_before=(observed + timedelta(seconds=max(60, exc.retry_after_seconds or 0))).isoformat()
+                    if exc.status_code == 429 else None, updated_at=observed_at)
+            else:
+                updated = replace(
+                    current,
+                    status="submission_unknown" if exc.outcome_unknown else "failed",
+                    retry_not_before=(observed + timedelta(seconds=_request_retry_seconds(exc))).isoformat()
+                    if exc.outcome_unknown else None,
+                    failure_code=("formal_submission_outcome_unknown:" if exc.outcome_unknown
+                                  else "formal_submission_rejected:") + exc.code,
+                    updated_at=observed_at,
                 )
-                + exc.code,
-                updated_at=observed_at,
-            )
             replace_formal_submission_attempt(
                 connection,
                 updated,
                 expected_status=current.status,
                 expected_updated_at=current.updated_at,
             )
+        if account_refused:
+            raise
         return _advance_result(
             run,
             attempt.cycle_number,
@@ -801,6 +813,18 @@ def _advance_formal_post(
         task_id=attempt.task_id,
         platform_request_performed=True,
     )
+
+
+def _restore_unposted_candidate(connection, attempt, *, observed_at: str) -> None:
+    """Return a reservation to its original source inside the caller's transaction."""
+    release_unposted_submission(connection, attempt)
+    if attempt.source == "qualified_archive":
+        archive_qualified_alpha(connection, task_id=attempt.task_id, archived_at=observed_at)
+    elif attempt.source == "queue":
+        snapshot = get_backtest_task(connection, attempt.task_id)
+        create_formal_submission_queue_item(connection, FormalSubmissionQueueRecord(
+            attempt.task_id, snapshot.task.account_scope, attempt.run_id, attempt.cycle_number,
+            attempt.family_root_task_id, normalize_submitted_formula(snapshot.task.formula), observed_at))
 
 
 def _guard_ready_attempt(
@@ -1204,7 +1228,7 @@ def _finish_attempt(
         updated = replace(
             current,
             status=status,
-            retry_not_before=None,
+            retry_not_before=current.retry_not_before if failure_code == "formal_submission_check_timeout" else None,
             failure_code=failure_code,
             updated_at=observed_at,
         )

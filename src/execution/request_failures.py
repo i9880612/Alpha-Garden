@@ -54,7 +54,7 @@ def handle_automated_request_failure(
         return AutomatedRequestFailure(stopped, None)
 
     local_retry_delay = request_retry_delay_seconds(run.request_failure_count)
-    if (is_slow_rate_limit(error) and error.retry_after_seconds is None):
+    if is_slow_rate_limit(error) and (error.retry_after_seconds is None or not isinstance(error, PnlAccountRequestError)):
         local_retry_delay = max(_SLOW_RATE_LIMIT_DELAY_SECONDS, local_retry_delay)
     retry_delay = max(
         local_retry_delay,
@@ -79,7 +79,8 @@ def handle_automated_request_failure(
 def is_slow_rate_limit(error: WorldQuantRequestError) -> bool:
     """429 from an endpoint whose allowance refills about once a minute."""
     return error.status_code == 429 and (
-        isinstance(error, PnlAccountRequestError) or error.code == FORMAL_CHECK_RATE_LIMIT_CODE)
+        isinstance(error, PnlAccountRequestError)
+        or error.code in {FORMAL_CHECK_RATE_LIMIT_CODE, "worldquant_formal_submission_http_error"})
 
 
 def request_retry_delay_seconds(previous_failures: int) -> float:

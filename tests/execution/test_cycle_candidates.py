@@ -683,6 +683,13 @@ class ImprovementCandidatePoolTests(unittest.TestCase):
         self.assertFalse(at_boundary[TEMPORAL_CHANGE_REFRAME])
         self.assertFalse(at_boundary[GROUP_RELATIVE_REFRAME])
         self.assertIn("ts_decay_linear(", at_boundary[TEMPORAL_PERSISTENCE_REFRAME][0])
+        moderate = replace(self.parent, result=replace(self.parent.result, turnover=0.20))
+        [pool] = self._pools(eligible_parent_task_ids=(moderate.task.task_id,),
+            completed_by_task_id={moderate.task.task_id: moderate}, stage=STRUCTURAL_EVOLUTION_STAGE)
+        # With no directly applicable prescription, keep smoothing and edits
+        # available for normal rotation without forcing either ahead.
+        self.assertTrue(any(item.family == TEMPORAL_PERSISTENCE_REFRAME for item in pool.candidates))
+        self.assertEqual(pool.prescribed_families, ())
         fast = formulas(0.4)[TEMPORAL_PERSISTENCE_REFRAME]
         self.assertIn("ts_decay_linear(rank(close),5)", fast[0])
         self.assertLess(next(i for i, f in enumerate(fast) if "ts_mean(rank(close),5)" in f),

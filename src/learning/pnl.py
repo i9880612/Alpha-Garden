@@ -4,6 +4,12 @@ import bisect
 import math
 import statistics
 
+try:
+    from math import sumprod
+except ImportError:  # Python 3.11
+    def sumprod(first, second):
+        return math.fsum(x * y for x, y in zip(first, second, strict=True))
+
 
 # A pair's correlation depends only on the two stored curves, which never change once
 # collected. Results for curves whose stored content is identified (content_hash) are
@@ -75,14 +81,12 @@ class PnlCorrelations:
                 if za is None or zb is None or len(za) < minimum_intervals:
                     self._results[pair] = None
                 else:
-                    value = max(-1.0, min(1.0, math.sumprod(za, zb)))
+                    dot = sumprod(za, zb)
+                    value = max(-1.0, min(1.0, dot))
                     self._results[pair] = value if math.isfinite(value) else None
                 return self._results[pair]
-            if a[0] is b[0]:
-                intervals, x, y = a[0], a[1], b[1]
-            else:
-                intervals = tuple(sorted(a[2].keys() & b[2].keys()))
-                x, y = tuple(a[2][k] for k in intervals), tuple(b[2][k] for k in intervals)
+            intervals = tuple(sorted(a[2].keys() & b[2].keys()))
+            x, y = tuple(a[2][k] for k in intervals), tuple(b[2][k] for k in intervals)
             if calendar_years is not None:
                 start = _recent_calendar_start(intervals, calendar_years)
                 x, y = x[start:], y[start:]

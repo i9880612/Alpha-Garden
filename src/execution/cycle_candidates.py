@@ -195,7 +195,10 @@ class ImprovementCandidatePool:
 
     @property
     def prescribed_families(self) -> tuple[str, ...]:
-        return self.diagnosis.families if self.diagnosis is not None else ()
+        if self.diagnosis is None:
+            return ()
+        available = {candidate.family for candidate in self.candidates}
+        return tuple(family for family in self.diagnosis.families if family in available)
 
     @property
     def blocked_request_count(self) -> int:

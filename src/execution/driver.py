@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from collections.abc import Callable
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from execution.cycle_backtests import (
@@ -39,6 +39,7 @@ from execution.submissions import (
     fail_unclaimed_automated_submission,
 )
 from persistence.database import open_database
+from persistence.submissions import FORMAL_SUBMISSION_RATE_LIMITED
 from persistence.runs import (
     AutomatedRunRecord,
     get_automated_run,
@@ -391,11 +392,20 @@ def _advance_formal_submission_phase(
             not uses_continuous_recovery(run)
             and run.request_failure_count + 1 >= run.max_request_failures
         ):
+            failure_code = f"formal_submission_request_failed:{exc.code}"
+            retry_at = None
+            if exc.status_code == 429:
+                failure_code = FORMAL_SUBMISSION_RATE_LIMITED
+                retry_at = (_timestamp(observed_at) + timedelta(
+                    seconds=max(60, exc.retry_after_seconds or 0))).isoformat()
+            elif exc.status_code in {401, 403}:
+                failure_code = "formal_submission_account_denied"
             fail_unclaimed_automated_submission(
                 database_path,
                 run.run_id,
                 observed_at=observed_at,
-                failure_code=f"formal_submission_request_failed:{exc.code}",
+                failure_code=failure_code,
+                retry_not_before=retry_at,
             )
         failure = handle_automated_request_failure(
             database_path,

@@ -40,7 +40,7 @@ class SubmissionProgress:
             "正式提交：本次处理 %s 条（含待恢复项）", len(self.task_ids)
         )
 
-    def observe(self, task_id: str | None):
+    def observe(self, task_id: str | None, *, unclaimed_retries: frozenset[str] = frozenset()):
         logger = logging.getLogger(LOGGER_NAME)
         if not logger.isEnabledFor(logging.INFO):
             return
@@ -54,7 +54,9 @@ class SubmissionProgress:
                     for item in list_formal_submission_attempts(
                         connection, account_scope=self.account_scope
                     )
-                    if item.task_id in self.task_ids
+                    # Other due candidates may still carry a previous command's
+                    # timeout until we actually claim them.
+                    if item.task_id in self.task_ids and item.task_id not in unclaimed_retries
                 )
                 current = next(
                     (item for item in attempts if item.task_id == task_id), None

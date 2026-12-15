@@ -21,6 +21,31 @@ class AutomatedSubmissionTests(unittest.TestCase):
     def test_unavailable_pre_submission_detail_does_not_hold_the_queue(self):
         self._assert_pre_submission_wait_is_bounded("detail")
 
+    def test_automatic_post_throttle_defers_fresh_check_until_retry_after(self):
+        run_id = self.fixture._prepare_run(automatic_submissions_enabled=True, max_pending_seconds=300)
+        time = FakeTime("2026-08-30T00:01:31+08:00")
+        events = []
+
+        class Throttled(fixture.DriverClient):
+            def fetch_formal_submission_check(self, *, platform_alpha_id):
+                events.append(("check", time.now()))
+                return super().fetch_formal_submission_check(platform_alpha_id=platform_alpha_id)
+
+            def submit_formal_alpha(self, *, platform_alpha_id):
+                events.append(("post", time.now()))
+                if len(events) == 2:
+                    raise WorldQuantRequestError("worldquant_formal_submission_http_error",
+                        status_code=429, retryable=True, outcome_unknown=False, retry_after_seconds=120)
+                return super().submit_formal_alpha(platform_alpha_id=platform_alpha_id)
+
+        client = Throttled(self.fixture._accepted())
+        self.fixture._advance(client, minute=1)
+        self.fixture._prepare_backtests(run_id, ("rank(close)",), created_at="2026-08-30T00:01:30+08:00")
+        result = run_automated_run(self.db, client, run_id, clock=time.now, waiter=time.wait)
+        self.assertEqual(result.run.status, "completed")
+        self.assertEqual([kind for kind, _ in events], ["check", "post", "check", "post"])
+        self.assertGreaterEqual((events[2][1] - events[1][1]).total_seconds(), 120)
+
     def test_pending_check_releases_queue_without_breaking_retry_after(self):
         self._assert_pre_submission_wait_is_bounded("check")
 
