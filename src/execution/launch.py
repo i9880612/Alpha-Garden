@@ -55,11 +55,12 @@ def launch_automated_run(
     clock: Clock | None = None,
     waiter: Waiter | None = None,
     client_factory: ClientFactory | None = None,
+    expected_settings: WorldQuantConnectionSettings | None = None,
     run_created: RunCreatedObserver | None = None,
 ) -> AutomatedRunCompletion:
     _validate_launch_authority(limits)
     validate_automated_run_poll_interval(poll_interval_seconds)
-    connection_settings = load_worldquant_connection_settings(environment_path)
+    connection_settings = load_worldquant_connection_settings(environment_path, expected=expected_settings)
 
     current_time = clock or _utc_now
     with exclusive_run_process(database_path):
@@ -112,9 +113,10 @@ def resume_automated_run(
     clock: Clock | None = None,
     waiter: Waiter | None = None,
     client_factory: ClientFactory | None = None,
+    expected_settings: WorldQuantConnectionSettings | None = None,
 ) -> AutomatedRunCompletion:
     validate_automated_run_poll_interval(poll_interval_seconds)
-    connection_settings = load_worldquant_connection_settings(environment_path)
+    connection_settings = load_worldquant_connection_settings(environment_path, expected=expected_settings)
     with exclusive_run_process(database_path):
         _require_run_account_scope(
             database_path,

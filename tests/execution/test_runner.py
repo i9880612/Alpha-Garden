@@ -1238,6 +1238,61 @@ class AutomatedRunnerTests(unittest.TestCase):
         self.assertEqual(client.calls.count("submit"), 1)
         self.assertEqual(fake_time.waits, [5.0, 1.0, 1.0, 1.0, 2.0, 1.0, 1.0])
 
+    def test_resume_reopens_retry_budget_without_shortening_last_rate_limit(self):
+        from execution.runs import resume_request_failed_run
+
+        run_id = self._prepare_running_task(max_pending_seconds=600)
+        clock = FakeTime("2026-08-30T00:01:31+08:00")
+        limited = WorldQuantRequestError("limited", status_code=429, retryable=True,
+                                         outcome_unknown=False, retry_after_seconds=120)
+        client = RunnerClient(authentications=(limited,) * 3)
+        failed = run_automated_run(self.database_path, client, run_id, clock=clock.now, waiter=clock.wait)
+        self.assertEqual(failed.run.stop_reason, "request_failure_limit_reached")
+        stopped = clock.now()
+        clock.advance(1)
+        resume_request_failed_run(self.database_path, run_id)
+        requests = []
+        fresh = RunnerClient(self._accepted(), authentication_observer=lambda: requests.append(clock.now()))
+        run_automated_run(self.database_path, fresh, run_id, clock=clock.now, waiter=clock.wait)
+        self.assertEqual((requests[0] - stopped).total_seconds(), 120)
+
+    def test_stop_after_platform_error_keeps_original_attempt_and_retry_identity(self):
+        from execution.real_backtests import advance_real_backtest, prepare_real_backtest
+        from execution.runs import retire_previous_automated_runs
+        from persistence.backtests import list_started_backtest_task_ids, backtest_was_cancelled_before_submission
+        from persistence.platform_retries import platform_retry_used
+
+        from execution.research_feedback import load_research_feedback
+        from persistence.console import formula_page
+
+        run_id = self._prepare_running_task(max_pending_seconds=600)
+        with open_database(self.database_path) as connection:
+            task_id = connection.execute("SELECT task_id FROM backtest_tasks").fetchone()[0]
+        client = RunnerClient(self._accepted(), polls=(BacktestPollObservation(
+            "failed", None, "ERROR", None, "test failure"),))
+        client.authenticate()
+        for second in (31, 32):
+            advance_real_backtest(self.database_path, client, task_id,
+                                  observed_at=f"2026-08-30T00:01:{second}+08:00",
+                                  allow_submission=True, max_pending_seconds=600)
+            with open_database(self.database_path) as connection:
+                self.assertIn(task_id, list_started_backtest_task_ids(connection))
+                feedback = load_research_feedback(connection, run_id,
+                    observed_at=datetime.fromisoformat("2026-08-30T00:01:33+08:00"))
+                self.assertEqual(sum(source.attempted for source in feedback.sources), 1)
+                ids, total, _ = formula_page(connection, "group-account", run_id=run_id,
+                    execution="started", search="", grade="", page=1, page_size=10)
+                self.assertEqual((ids, total), ((task_id,), 1))
+        retire_previous_automated_runs(self.database_path, account_scope="group-account",
+                                       observed_at="2026-08-30T00:02:00+08:00")
+        with open_database(self.database_path) as connection:
+            task = get_backtest_task(connection, task_id).task
+            self.assertFalse(backtest_was_cancelled_before_submission(task))
+            self.assertTrue(platform_retry_used(connection, task_id))
+        again = prepare_real_backtest(self.database_path, account_scope="group-account", formula=task.formula,
+                                      settings=self.settings, created_at="2026-08-30T00:03:00+08:00")
+        self.assertEqual(again.task.task_id, task_id)
+
     def test_authentication_failure_limit_stops_without_submitting(self) -> None:
         run_id = self._prepare_running_task(max_pending_seconds=60)
         failure = WorldQuantRequestError(

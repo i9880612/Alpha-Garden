@@ -233,7 +233,7 @@ def _plan_submission_opportunities(
 
     available = tuple(s for s in checked if available_for_check(s))
     unsettled_tasks = {task.task_id for task in list_active_backtest_tasks(connection)
-                       if task.submission_started_at is not None}
+                       if task.was_attempted}
     unsettled_parents = {
         mutation.parent_task_id for mutation in mutations
         if mutation.child_task_id in unsettled_tasks

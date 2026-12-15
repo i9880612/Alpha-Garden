@@ -11,6 +11,7 @@ from execution.backtests import (
     remaining_backtest_pending_seconds,
 )
 from execution.cycle_backtests import settle_failed_automated_cycle_if_terminal
+from execution.pnl import PNL_CAPTURE_ACTIONS, PNL_REQUEST_PAUSE_SECONDS
 from execution.real_backtests import RealBacktestAdvance, advance_real_backtest
 from execution.seeds import synchronize_signal_seeds
 from execution.qualified_archive import synchronize_qualified_alpha_archive
@@ -206,4 +207,7 @@ def finish_stopped_run_backtests(
             )
         if advanced is not None:
             request_count += int(advanced.platform_request_performed)
-        waiter(min(60.0, remaining, poll_interval_seconds))
+        delay = min(60.0, remaining, poll_interval_seconds)
+        if advanced is not None and advanced.action in PNL_CAPTURE_ACTIONS:
+            delay = max(delay, PNL_REQUEST_PAUSE_SECONDS)
+        waiter(delay)

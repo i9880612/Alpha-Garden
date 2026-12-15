@@ -76,6 +76,13 @@ class CandidateSelectionTests(unittest.TestCase):
             "explicit_family_representative",
         )
 
+    def test_explicit_representative_must_be_eligible(self):
+        with self.assertRaisesRegex(ValueError, "selection_family_representative_mismatch"):
+            select_candidates((
+                SelectionCandidate("eligible", "family"),
+                SelectionCandidate("rejected", "family", rejection_reasons=("uncontrolled_tail",)),
+            ), requested_count=1, family_representatives=(("family", "rejected"),))
+
     def test_representative_must_belong_to_the_declared_family(self) -> None:
         with self.assertRaisesRegex(
             ValueError,

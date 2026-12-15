@@ -41,6 +41,8 @@ class FormulaLogicTests(unittest.TestCase):
             "close+(-close)",
             "subtract(close,close)",
             "subtract(y=close,x=close)",
+            "close+reverse(x=close)",
+            "add(y=close,x=reverse(x=close))",
             "rank(volume+(close-close))",
         )
 

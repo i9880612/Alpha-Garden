@@ -456,7 +456,7 @@ def build_improvement_candidate_pools(
                 and reserved_task.status in BACKTEST_ACTIVE_STATUSES
             ):
                 blocked_by_family[family] += 1
-                if reserved_task.submission_started_at is not None:
+                if reserved_task.was_attempted:
                     attempted_by_family[family] += 1
                 continue
             if (
@@ -464,7 +464,7 @@ def build_improvement_candidate_pools(
                 and reserved_task.status in BACKTEST_TERMINAL_STATUSES
             ):
                 consumed_by_family[family] += 1
-                if reserved_task.submission_started_at is not None:
+                if reserved_task.was_attempted:
                     attempted_by_family[family] += 1
                 continue
             if reserved_task is not None:
@@ -513,7 +513,7 @@ def build_improvement_candidate_pools(
                     or task.settings_json != parent.task.settings_json
                     or backtest_was_cancelled_before_submission(task)):
                 continue
-            if task.submission_started_at is not None:
+            if task.was_attempted:
                 attempted_by_family[mutation.action] += 1
             elif task.status in BACKTEST_ACTIVE_STATUSES:
                 unsubmitted_by_family[mutation.action] += 1

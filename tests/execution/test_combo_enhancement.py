@@ -69,6 +69,23 @@ class ComboEnhancementCompanionTests(unittest.TestCase):
                                           parents=parents, mutations=list_backtest_mutations(connection))
         return seen
 
+    def test_frozen_children_reserve_a_companion_only_until_cancelled(self):
+        from execution.backtests import cancel_unsubmitted_backtest_task
+
+        with open_database(self.database_path) as connection:
+            parent = complete_candidate(connection, prepare_candidate(connection), grade="AVERAGE")
+            companion = self._companion(connection)
+            for _ in range(MAX_LINEAGES_PER_COMPANION):
+                user = complete_candidate(connection, prepare_candidate(connection), grade="AVERAGE")
+                child = prepare_candidate(connection, start=False)
+                create_backtest_mutation(connection, BacktestMutationRecord(
+                    child.task.task_id, user.task.task_id, COMBO_ENHANCEMENT, "formula",
+                    user.task.formula, f"zscore({user.task.formula})+zscore({companion.task.formula})"))
+            self.assertFalse(self._offered(connection, (parent,)).get(parent.task.platform_alpha_id))
+            cancel_unsubmitted_backtest_task(connection, child.task.task_id, observed_at=FINISHED)
+            self.assertEqual(self._offered(connection, (parent,))[parent.task.platform_alpha_id],
+                             [companion.task.platform_alpha_id])
+
     def test_a_companion_used_by_enough_lineages_is_no_longer_offered(self):
         with open_database(self.database_path) as connection:
             parent = complete_candidate(connection, prepare_candidate(connection), grade="AVERAGE")
@@ -156,6 +173,23 @@ class ComboEnhancementCompanionTests(unittest.TestCase):
             "SELECT points_json FROM platform_pnl_series WHERE platform_alpha_id=?",
             (snapshot.task.platform_alpha_id,)).fetchone()[0])
         return [b - a for (_, a), (_, b) in zip(points, points[1:])]
+
+    def test_missing_point_does_not_make_a_duplicate_companion_independent(self):
+        from dataclasses import replace
+
+        with open_database(self.database_path) as connection:
+            parent = complete_candidate(connection, prepare_candidate(connection), grade="AVERAGE")
+            first = self._companion(connection)
+            copy = self._companion(connection, sharpe=0.9)
+            changes = [1.0, -1.0] * 300
+            changes[299] = 100.0
+            self._replace_curve(connection, first, changes)
+            alpha = copy.task.platform_alpha_id
+            curve = series(alpha, changes, "group-account")
+            connection.execute("DELETE FROM platform_pnl_series WHERE platform_alpha_id=?", (alpha,))
+            save_pnl_series(connection, replace(curve, points=curve.points[:300] + curve.points[301:]))
+            self.assertEqual(self._offered(connection, (parent,))[parent.task.platform_alpha_id],
+                             [first.task.platform_alpha_id])
 
     def test_a_child_predicted_to_copy_another_lineage_is_skipped_before_backtest(self):
         from generation.combo_enhancement import EnhancementPlan

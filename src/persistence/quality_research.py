@@ -4,6 +4,8 @@ from __future__ import annotations
 import sqlite3
 from dataclasses import dataclass
 
+from persistence.platform_retries import BACKTEST_ATTEMPTED_SQL
+
 
 def initialize_quality_research_schema(connection: sqlite3.Connection) -> None:
     connection.execute("""CREATE TABLE IF NOT EXISTS quality_research_tasks (
@@ -33,9 +35,9 @@ class QualityResearchTask:
 def list_quality_research_tasks(connection: sqlite3.Connection) -> tuple[QualityResearchTask, ...]:
     # Older optimization runs identify their purpose unambiguously. Ordinary
     # historical mutations lacking a purpose record are not relabeled as quality.
-    return tuple(QualityResearchTask(*row) for row in connection.execute("""
+    return tuple(QualityResearchTask(*row) for row in connection.execute(f"""
         SELECT t.task_id, t.account_scope, t.settings_json, q.root_task_id,
-            t.submission_started_at IS NOT NULL
+               {BACKTEST_ATTEMPTED_SQL}
         FROM backtest_tasks t
         LEFT JOIN quality_research_tasks q USING(task_id)
         LEFT JOIN automated_run_backtests b USING(task_id)

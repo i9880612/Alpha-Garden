@@ -116,6 +116,25 @@ def require_complete(database, account="fixture-account"):
         require_submitted_baseline(connection, account_scope=account)
 
 
+def test_pnl_requests_keep_two_seconds_between_consecutive_curves(setup):
+    database, clock, _ = setup
+    client = ReadOnlyClient([payload("a"), payload("b"), payload("c")])
+    times = []
+
+    def pnl(**kwargs):
+        times.append(clock[0])
+        return PnlObservation(client.points)
+
+    def wait(seconds):
+        clock[0] += timedelta(seconds=seconds)
+
+    client.fetch_pnl = pnl
+    result = sync_submitted_alphas(database, database.parent / "fixture.env", clock=lambda: clock[0],
+                                   waiter=wait, client_factory=lambda _: client)
+    assert result.completed and len(times) == 3
+    assert all((b - a).total_seconds() >= 2 for a, b in zip(times, times[1:]))
+
+
 def test_all_pages_hidden_decommissioned_payload_pnl_and_no_seed_import(setup):
     database, _, run = setup
     client = ReadOnlyClient([payload("a"), payload("b", status="DECOMMISSIONED"), payload("c", hidden=True)])

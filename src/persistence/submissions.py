@@ -80,9 +80,16 @@ class FormalSubmissionAttemptRecord:
         # must not outrank a newer peak or be mistaken for an outstanding POST.
         return self.status in FORMAL_SUBMISSION_ACTIVE_STATUSES and not self.can_restart_check
 
+    @property
+    def check_due_at(self) -> datetime | None:
+        if not self.can_restart_check:
+            return None
+        return max(datetime.fromisoformat(self.updated_at),
+                   datetime.fromisoformat(self.retry_not_before or self.updated_at))
+
     def check_due(self, observed_at: datetime) -> bool:
-        return (self.can_restart_check and observed_at >= datetime.fromisoformat(self.updated_at)
-                and (self.retry_not_before is None or observed_at >= datetime.fromisoformat(self.retry_not_before)))
+        due = self.check_due_at
+        return due is not None and observed_at >= due
 
 
 def initialize_submission_schema(connection: sqlite3.Connection) -> None:
@@ -402,27 +409,25 @@ def list_formal_submission_attempts(
     return tuple(_attempt_from_row(row) for row in rows)
 
 
+def next_formal_check_due(connection: sqlite3.Connection, observed_at: datetime) -> datetime | None:
+    rows = connection.execute("""
+        SELECT * FROM formal_submission_attempts
+        WHERE status IN ('failed', 'detail_pending', 'check_pending') AND submission_claimed_at IS NULL
+    """)
+    return min((due for row in rows if (due := _attempt_from_row(row).check_due_at) is not None
+                and due > observed_at), default=None)
+
+
 def account_has_active_formal_submission(
-    connection: sqlite3.Connection,
-    account_scope: str,
+    connection: sqlite3.Connection, account_scope: str, *, observed_at: datetime,
 ) -> bool:
-    _require_clean_text(
-        account_scope,
-        "formal_submission_account_scope_invalid",
+    return any(
+        attempt.requires_resume
+        or (attempt.failure_code == FORMAL_SUBMISSION_RATE_LIMITED
+            and attempt.retry_not_before is not None
+            and not attempt.check_due(observed_at))
+        for attempt in list_formal_submission_attempts(connection, account_scope=account_scope)
     )
-    placeholders = ", ".join("?" for _ in FORMAL_SUBMISSION_ACTIVE_STATUSES)
-    row = connection.execute(
-        f"""
-        SELECT 1
-        FROM formal_submission_attempts AS attempts
-        JOIN backtest_tasks AS tasks ON tasks.task_id = attempts.task_id
-        WHERE tasks.account_scope = ?
-          AND attempts.status IN ({placeholders})
-        LIMIT 1
-        """,
-        (account_scope, *sorted(FORMAL_SUBMISSION_ACTIVE_STATUSES)),
-    ).fetchone()
-    return row is not None
 
 
 def automated_run_has_unresolved_formal_submission(

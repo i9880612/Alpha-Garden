@@ -430,6 +430,9 @@ def _advance_formal_submission_phase(
     if (
         formal_submission.platform_request_performed
         and formal_submission.run_status == "running"
+        and formal_submission.action != "formal_submission_confirmation_retry"
+        and not (formal_submission.action == "formal_submission_check_passed"
+                 and run.last_request_status_code == 429)
     ):
         current_run = clear_automated_request_failures(
             database_path,

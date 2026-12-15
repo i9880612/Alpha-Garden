@@ -96,8 +96,8 @@ def prune_pnl_series(
             connection.execute("BEGIN IMMEDIATE")
             candidates, payload_bytes, retained = _partition_pnl_retention(connection, cutoff)
             deleted_count = delete_pnl_series_rows(connection, candidates)
-        if deleted_count != len(candidates):
-            raise ValueError("pnl_prune_row_count_mismatch")
+            if deleted_count != len(candidates):
+                raise ValueError("pnl_prune_row_count_mismatch")
         if vacuum:
             vacuum_database_file(path)
         bytes_after = path.stat().st_size

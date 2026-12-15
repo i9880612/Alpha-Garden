@@ -19,13 +19,14 @@ class YearlyStability:
     year_count: int
     non_positive_years: int
     min_signed_sharpe: float
+    recent_years_positive: bool
     recent_signed_sharpe: float
     recent_sharpe_ratio: float | None
 
     @property
     def companion_stable(self) -> bool:
         return (
-            self.recent_signed_sharpe > 0
+            self.recent_years_positive
             and self.non_positive_years * 2 < self.year_count
             and (
                 self.recent_sharpe_ratio is None
@@ -36,7 +37,7 @@ class YearlyStability:
     @property
     def submission_stable(self) -> bool:
         return (
-            self.recent_signed_sharpe > 0
+            self.recent_years_positive
             and self.non_positive_years * 2 < self.year_count
             and (
                 self.recent_sharpe_ratio is None
@@ -94,6 +95,7 @@ def assess_yearly_stability(
         year_count=len(signed),
         non_positive_years=non_positive,
         min_signed_sharpe=min_signed,
+        recent_years_positive=all(value > 0 for value in signed[-RECENT_WINDOW_YEARS:]),
         recent_signed_sharpe=recent_signed,
         recent_sharpe_ratio=ratio,
     )

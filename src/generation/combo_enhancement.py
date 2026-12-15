@@ -76,7 +76,7 @@ class EnhancementSignal:
     """A backtested formula, its day-to-day PnL changes and (if known) its platform metrics."""
     alpha_id: str
     expression: Expression
-    daily_pnl: Mapping[str, float]
+    daily_pnl: Mapping[tuple[str, str], float]
     metrics: BacktestMetrics | None = None
 
 

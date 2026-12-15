@@ -7,7 +7,8 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from execution.runs import record_automated_run_failure
+from execution.request_failures import request_retry_delay_seconds
+from execution.runs import record_automated_run_failure, schedule_automated_request_retry
 from execution.qualified_archive import consume_qualified_alpha_archive
 from execution.qualified_candidates import load_submission_opportunity_ids
 from execution.submission_queue import claim_next_submission_queue_item
@@ -105,6 +106,7 @@ def advance_submission_queue(
     allow_expired_confirmation: bool = False,
     restart_ids: frozenset[str] = frozenset(),
     source: str = "queue",
+    request_failure_count: int = 0,
 ) -> FormalSubmissionAdvance:
     return _advance_formal_submission_scope(
         database_path,
@@ -114,6 +116,7 @@ def advance_submission_queue(
         account_scope=account_scope,
         finalization_cycle_number=None,
         automated=False,
+        request_failure_count=request_failure_count,
         authorized_task_ids=authorized_task_ids,
         allow_expired_confirmation=allow_expired_confirmation,
         restart_ids=restart_ids, source=source,
@@ -176,6 +179,7 @@ def _advance_formal_submission_scope(
     allow_expired_confirmation: bool = False,
     restart_ids: frozenset[str] = frozenset(),
     source: str = "queue",
+    request_failure_count: int = 0,
 ) -> FormalSubmissionAdvance:
     if source not in {"queue", "qualified_archive", "optimization"} or (automated and source != "queue"):
         raise ValueError("formal_submission_source_invalid")
@@ -251,11 +255,6 @@ def _advance_formal_submission_scope(
 
         source_run = run or _required_run(connection, attempt.run_id)
 
-    if attempt.failure_code == FORMAL_SUBMISSION_RATE_LIMITED and attempt.retry_not_before:
-        cooling = (_timestamp(attempt.retry_not_before) - observed).total_seconds()
-        if cooling > 0:
-            return _advance_result(source_run, attempt.cycle_number, action="formal_submission_retry_wait",
-                                   task_id=attempt.task_id, retry_after_seconds=cooling)
     remaining = None
     if attempt.status in {"detail_pending", "check_pending", "ready"}:
         snapshot = _required_snapshot(database_path, attempt.task_id)
@@ -273,7 +272,7 @@ def _advance_formal_submission_scope(
                 source_run, attempt.cycle_number, action="formal_submission_check_timeout",
                 task_id=attempt.task_id,
             )
-    if attempt.retry_not_before is not None:
+    if remaining is not None and attempt.retry_not_before is not None:
         retry_at = _timestamp(attempt.retry_not_before)
         if retry_at > observed:
             return _advance_result(
@@ -281,8 +280,7 @@ def _advance_formal_submission_scope(
                 attempt.cycle_number,
                 action="formal_submission_retry_wait",
                 task_id=attempt.task_id,
-                retry_after_seconds=min((retry_at - observed).total_seconds(),
-                                        remaining if remaining is not None else math.inf),
+                retry_after_seconds=min((retry_at - observed).total_seconds(), remaining),
             )
     if attempt.status in {"detail_pending", "check_pending"}:
         read = _advance_formal_detail if attempt.status == "detail_pending" else _advance_formal_check
@@ -357,8 +355,7 @@ def _advance_formal_submission_scope(
             source_run,
             attempt,
             observed_at=observed_at,
-            allow_failed_run=False,
-            fail_run_on_timeout=automated,
+            request_failure_count=source_run.request_failure_count if automated else request_failure_count,
             allow_expired_confirmation=allow_expired_confirmation,
         )
     raise ValueError("formal_submission_active_status_invalid")
@@ -399,8 +396,7 @@ def reconcile_failed_run_formal_submission(
         run,
         unresolved[0],
         observed_at=observed_at,
-        allow_failed_run=True,
-        fail_run_on_timeout=True,
+        allow_expired_confirmation=True,
     )
 
 
@@ -777,7 +773,7 @@ def _advance_formal_post(
             task_id=attempt.task_id,
             platform_request_performed=True,
             retry_after_seconds=(
-                _request_retry_seconds(exc) if exc.outcome_unknown else None
+                min(run.max_pending_seconds, _request_retry_seconds(exc)) if exc.outcome_unknown else None
             ),
         )
 
@@ -925,52 +921,27 @@ def _advance_formal_confirmation(
     attempt: FormalSubmissionAttemptRecord,
     *,
     observed_at: str,
-    allow_failed_run: bool,
-    fail_run_on_timeout: bool,
     allow_expired_confirmation: bool = False,
+    request_failure_count: int = 0,
 ) -> FormalSubmissionAdvance:
     observed = _timestamp(observed_at)
     assert attempt.submission_claimed_at is not None
-    if (
-        not allow_failed_run
-        and not allow_expired_confirmation
-        and _elapsed_seconds(attempt.submission_claimed_at, observed)
-        >= run.max_pending_seconds
-    ):
-        with open_database(database_path) as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            current = _required_attempt(connection, attempt.task_id)
-            unknown = replace(
-                current,
-                status="submission_unknown",
-                retry_not_before=None,
-                failure_code=(
-                    current.failure_code or "formal_submission_confirmation_timeout"
-                ),
-                updated_at=observed_at,
-            )
-            replace_formal_submission_attempt(
-                connection,
-                unknown,
-                expected_status=current.status,
-                expected_updated_at=current.updated_at,
-            )
-            result_run = run
-            if fail_run_on_timeout:
-                result_run = record_automated_run_failure(
-                    connection,
-                    run.run_id,
-                    failed_at=observed_at,
-                    reason="submission_reconciliation_required",
-                )
-        return _advance_result(
-            result_run,
-            attempt.cycle_number,
-            action="formal_submission_reconciliation_required",
-            task_id=attempt.task_id,
-            phase_terminal=not fail_run_on_timeout,
+    remaining = run.max_pending_seconds - _elapsed_seconds(attempt.submission_claimed_at, observed)
+    delay = (_timestamp(attempt.retry_not_before) - observed).total_seconds() if attempt.retry_not_before else 0
+    # A later explicit command may wait for one reconciliation read. The
+    # original claim still determines whether that read can start another poll.
+    wait_budget = run.max_pending_seconds if allow_expired_confirmation else remaining
+    if wait_budget <= 0 or delay > wait_budget:
+        return _record_confirmation_unknown(
+            database_path, run, attempt, observed_at=observed_at,
+            failure_code=attempt.failure_code or "formal_submission_confirmation_timeout",
+            retry_after_seconds=None, stop=True, platform_request_performed=False,
         )
-
+    if delay > 0:
+        return _advance_result(
+            run, attempt.cycle_number, action="formal_submission_retry_wait", task_id=attempt.task_id,
+            retry_after_seconds=delay,
+        )
     snapshot = _required_snapshot(database_path, attempt.task_id)
     assert snapshot.task.platform_alpha_id is not None
     try:
@@ -991,19 +962,18 @@ def _advance_formal_confirmation(
                 platform_alpha_id=snapshot.task.platform_alpha_id,
             )
     except (WorldQuantRequestError, ValueError) as exc:
+        error = exc if isinstance(exc, WorldQuantRequestError) else None
+        limited = error is not None and error.status_code == 429
+        retryable = error is not None and error.retryable and error.status_code not in {401, 403}
+        delay = request_retry_delay_seconds(request_failure_count) if retryable else 0.0
+        delay = max(delay, 60.0 if limited else 0.0, (error.retry_after_seconds or 0.0) if error else 0.0)
         return _record_confirmation_unknown(
-            database_path,
-            run,
-            attempt,
-            observed_at=observed_at,
-            failure_code=(
-                f"formal_submission_confirmation_unknown:{type(exc).__name__}:{exc}"
-            ),
-            retry_after_seconds=(
-                _request_retry_seconds(exc)
-                if isinstance(exc, WorldQuantRequestError)
-                else _DEFAULT_RETRY_SECONDS
-            ),
+            database_path, run, attempt, observed_at=observed_at,
+            failure_code=(FORMAL_SUBMISSION_RATE_LIMITED if limited else
+                          f"formal_submission_confirmation_unknown:{type(exc).__name__}:{exc}"),
+            retry_after_seconds=delay or None,
+            error=error,
+            stop=allow_expired_confirmation or not retryable or request_failure_count + 1 >= run.max_request_failures,
         )
     if confirmed is None:
         assessment = assess_formal_check_payload(result.payload) if result else None
@@ -1046,6 +1016,7 @@ def _advance_formal_confirmation(
             failure_code="formal_submission_confirmation_pending",
             retry_after_seconds=(result.retry_after_seconds or _DEFAULT_RETRY_SECONDS)
             if result else _DEFAULT_RETRY_SECONDS,
+            stop=result is not None and result.status_code == 403,
         )
 
     with open_database(database_path) as connection:
@@ -1100,10 +1071,16 @@ def _record_confirmation_unknown(
     *,
     observed_at: str,
     failure_code: str,
-    retry_after_seconds: float,
+    retry_after_seconds: float | None,
+    stop: bool = False,
+    error: WorldQuantRequestError | None = None,
+    platform_request_performed: bool = True,
 ) -> FormalSubmissionAdvance:
     observed = _timestamp(observed_at)
-    retry_after = max(retry_after_seconds, _DEFAULT_RETRY_SECONDS)
+    assert attempt.submission_claimed_at is not None
+    remaining = run.max_pending_seconds - _elapsed_seconds(attempt.submission_claimed_at, observed)
+    retry_after = max(retry_after_seconds or 0.0, _DEFAULT_RETRY_SECONDS)
+    stop = stop or retry_after > remaining
     with open_database(database_path) as connection:
         connection.execute("BEGIN IMMEDIATE")
         current = _required_attempt(connection, attempt.task_id)
@@ -1112,7 +1089,8 @@ def _record_confirmation_unknown(
         unknown = replace(
             current,
             status="submission_unknown",
-            retry_not_before=(observed + timedelta(seconds=retry_after)).isoformat(),
+            retry_not_before=(observed + timedelta(seconds=retry_after)).isoformat()
+            if retry_after_seconds is not None else current.retry_not_before,
             failure_code=failure_code,
             updated_at=observed_at,
         )
@@ -1122,13 +1100,24 @@ def _record_confirmation_unknown(
             expected_status=current.status,
             expected_updated_at=current.updated_at,
         )
+        if stop and attempt.submission_mode == "automatic" and run.status == "running":
+            run = record_automated_run_failure(
+                connection, run.run_id, failed_at=observed_at, reason="submission_reconciliation_required",
+            )
+        elif not stop and error is not None and attempt.submission_mode == "automatic":
+            run = schedule_automated_request_retry(
+                connection, _required_run(connection, run.run_id), observed=observed,
+                retry_after_seconds=retry_after, error_code=error.code, status_code=error.status_code,
+            )
+    action = "formal_submission_confirmation_pending" if error is None else "formal_submission_confirmation_retry"
     return _advance_result(
         run,
         attempt.cycle_number,
-        action="formal_submission_confirmation_pending",
+        action="formal_submission_reconciliation_required" if stop else action,
+        phase_terminal=stop and attempt.submission_mode == "manual",
         task_id=attempt.task_id,
-        platform_request_performed=True,
-        retry_after_seconds=retry_after,
+        platform_request_performed=platform_request_performed,
+        retry_after_seconds=None if stop else retry_after,
     )
 
 

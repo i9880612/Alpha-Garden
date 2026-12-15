@@ -16,7 +16,7 @@ type RunPanel = { view: "details"; run: Run; taskId?: string } | { view: "logs";
 export default function RunsPage() {
   const { locale } = useOutletContext<{ locale: ConsoleLocale }>();
   const zh = locale === "zh-CN";
-  const { canOperate, start, pending, jobs, events } = useConsole();
+  const { canOperate, start, pending, awaitingJobId, jobs, events } = useConsole();
   const [modal, modalContext] = Modal.useModal();
   const [mode, setMode] = useState("normal");
   const [cycles, setCycles] = useState(1);
@@ -33,8 +33,8 @@ export default function RunsPage() {
   const logJob = activeJob || (latestJob?.request.kind !== "submit" && ["failed", "needs_attention"].includes(latestJob?.status ?? "") ? latestJob : undefined);
   const displayedRuns = runs.data?.items.map(run => activeJob?.run_id === run.run_id
     ? { ...run, status: activeJob.status } : run);
-  const panelJob = panel?.view === "logs" ? jobs.data?.items.find(job => job.id === panel.jobId) : undefined;
-  const panelOpen = panel?.view === "details" || (panel?.view === "logs" && (!panelJob || panel.jobId === logJob?.id));
+  const panelOpen = panel?.view === "details" || (panel?.view === "logs" &&
+    (panel.jobId === awaitingJobId || panel.jobId === logJob?.id));
   const startWithLogs = async (request: JobRequest) => {
     const jobId = await start(request);
     if (jobId) setPanel({ view: "logs", jobId });

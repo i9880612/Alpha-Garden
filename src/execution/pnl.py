@@ -34,6 +34,7 @@ from worldquant.pnl import PnlObservation
 
 
 SEED_PNL_LOOKBACK_DAYS = 30
+PNL_REQUEST_PAUSE_SECONDS = 2.0
 PNL_CAPTURE_ACTIONS = frozenset({"pnl_captured", "pnl_pending"})
 
 

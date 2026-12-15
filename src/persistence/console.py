@@ -6,6 +6,8 @@ import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
 
+from persistence.platform_retries import BACKTEST_ATTEMPTED_SQL
+
 
 @contextmanager
 def read_console_database(path: Path):
@@ -31,7 +33,7 @@ def formula_page(connection, account_scope, *, run_id, execution, search, grade,
     counts = dict(connection.execute(
         f"SELECT {group}, COUNT(*) {source} WHERE {scope} GROUP BY 1", parameters))
     if execution == "started":
-        scope += " AND t.submission_started_at IS NOT NULL"
+        scope += f" AND {BACKTEST_ATTEMPTED_SQL}"
     elif execution != "all":
         scope += f" AND ({group})=?"
         parameters.append(execution)
@@ -52,8 +54,8 @@ def formula_page(connection, account_scope, *, run_id, execution, search, grade,
 def attempted_task_ids(connection, account_scope, task_ids):
     if not task_ids:
         return frozenset()
-    return frozenset(row[0] for row in connection.execute("""
-        SELECT task_id FROM backtest_tasks WHERE account_scope=? AND submission_started_at IS NOT NULL
+    return frozenset(row[0] for row in connection.execute(f"""
+        SELECT task_id FROM backtest_tasks t WHERE account_scope=? AND {BACKTEST_ATTEMPTED_SQL}
         AND task_id IN (SELECT value FROM json_each(?))
     """, (account_scope, json.dumps(task_ids))))
 
@@ -62,9 +64,9 @@ def formula_facts(connection, account_scope, *, task_ids=None):
     if task_ids is not None and not task_ids:
         return []
     scope = " AND t.task_id IN (SELECT value FROM json_each(?))" if task_ids is not None else ""
-    return [dict(row) for row in connection.execute("""
+    return [dict(row) for row in connection.execute(f"""
         SELECT t.task_id, t.platform_alpha_id AS alpha_id, t.status, t.created_at,
-               t.finished_at, t.submission_started_at, t.failure_code,
+               t.finished_at, t.submission_started_at, t.failure_code, {BACKTEST_ATTEMPTED_SQL} AS attempted,
                r.grade, r.sharpe, r.fitness, r.turnover, r.returns, r.drawdown, r.margin,
                m.parent_task_id, p.platform_alpha_id AS parent_alpha_id, m.action,
                l.run_id, l.cycle_number, a.archived_at, q.enqueued_at,

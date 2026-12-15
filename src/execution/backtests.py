@@ -25,6 +25,7 @@ from persistence.backtests import (
     save_backtest_result,
     save_backtest_yearly_stats,
 )
+from persistence.platform_retries import platform_retry_used
 from worldquant.backtests import (
     BacktestCheck,
     BacktestDetail,
@@ -339,8 +340,12 @@ def cancel_unsubmitted_backtest_task(
     *,
     observed_at: str,
 ) -> BacktestSnapshot:
-    failure_code = "automated_run_stopped_before_submission"
-    failure_message = "自动运行已经停止，任务未提交到平台"
+    if platform_retry_used(connection, task_id):
+        failure_code = "platform_error"
+        failure_message = "平台首次回测返回 ERROR，自动运行在重发前停止"
+    else:
+        failure_code = "automated_run_stopped_before_submission"
+        failure_message = "自动运行已经停止，任务未提交到平台"
     snapshot = _required_snapshot(connection, task_id)
     if snapshot.task.status == "failed":
         if (

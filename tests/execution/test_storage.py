@@ -201,6 +201,18 @@ def test_preview_and_prune_protect_usable_combo_companion_material(database):
         assert connection.execute("SELECT COUNT(*) FROM backtest_yearly_stats").fetchone()[0] == 4
 
 
+def test_prune_count_mismatch_rolls_back_all_deletions(database):
+    with open_database(database) as connection:
+        completed(connection, "first")
+        completed(connection, "second")
+        connection.execute("""CREATE TRIGGER skip_one BEFORE DELETE ON platform_pnl_series
+            WHEN OLD.platform_alpha_id='second' BEGIN SELECT RAISE(IGNORE); END""")
+    with pytest.raises(ValueError, match="pnl_prune_row_count_mismatch"):
+        prune_pnl_series(database, observed_at=NOW)
+    with read_database(database) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM platform_pnl_series").fetchone()[0] == 2
+
+
 def test_prune_apply_deletes_only_eligible_pnl_rows_and_respects_lock(database):
     with open_database(database) as connection:
         completed(connection, "old_failure")

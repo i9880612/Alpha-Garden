@@ -45,7 +45,7 @@ class PnlCorrelations:
 
     def _prepare(self, key):
         if key not in self._prepared:
-            increments = _increments(self._points[key])
+            increments = pnl_increments(self._points[key])
             intervals = tuple(sorted(increments))
             # Equal calendars share an identity, avoiding repeated alignment work.
             intervals = self._intervals.setdefault(intervals, intervals)
@@ -123,14 +123,14 @@ def daily_pnl_correlation(first, second, *, minimum_intervals: int) -> float | N
     Both endpoints must match. A missing date cannot turn a two-session return
     into a one-session return, and cumulative levels are never correlated.
     """
-    increments = [_increments(points) for points in (first, second)]
+    increments = [pnl_increments(points) for points in (first, second)]
     intervals = sorted(increments[0].keys() & increments[1].keys())
     return _correlation(*(tuple(values[key] for key in intervals) for values in increments), minimum_intervals)
 
 
 def common_pnl_correlations(parent, child, reference, *, minimum_intervals: int):
     """Compare both pairs on the same original intervals, including both endpoints."""
-    increments = tuple(_increments(points) for points in (parent, child, reference))
+    increments = tuple(pnl_increments(points) for points in (parent, child, reference))
     intervals = sorted(increments[0].keys() & increments[1].keys() & increments[2].keys())
     values = tuple(tuple(item[key] for key in intervals) for item in increments)
     before = _correlation(values[0], values[2], minimum_intervals)
@@ -138,7 +138,8 @@ def common_pnl_correlations(parent, child, reference, *, minimum_intervals: int)
     return (before, after) if before is not None and after is not None else None
 
 
-def _increments(points):
+def pnl_increments(points) -> dict[tuple[str, str], float]:
+    """Match a cumulative change only when both observation dates agree."""
     return {(a[0], b[0]): b[1] - a[1] for a, b in zip(points, points[1:])}
 
 

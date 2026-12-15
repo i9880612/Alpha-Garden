@@ -659,7 +659,7 @@ class ComboParent:
     """A backtested single-template formula and its daily PnL changes."""
     variant: IdeaVariant
     sharpe: float
-    daily_pnl: Mapping[str, float]
+    daily_pnl: Mapping[tuple[str, str], float]
 
 
 @dataclass(frozen=True, slots=True)
@@ -817,7 +817,8 @@ def _tried_idea_pairs(
 
 def _balancing_weights(first: ComboParent, second: ComboParent) -> tuple[float, float]:
     """Weight the calmer parent up so both move the combined PnL about equally."""
-    swings = [_daily_swing(first.daily_pnl), _daily_swing(second.daily_pnl)]
+    intervals = sorted(first.daily_pnl.keys() & second.daily_pnl.keys())
+    swings = [_daily_swing([parent.daily_pnl[key] for key in intervals]) for parent in (first, second)]
     if min(swings) <= 0:
         return (1.0, 1.0)
     ratio = min(round(max(swings) / min(swings), 1), COMBO_MAX_WEIGHT)
@@ -826,8 +827,7 @@ def _balancing_weights(first: ComboParent, second: ComboParent) -> tuple[float, 
     return (ratio, 1.0) if swings[0] < swings[1] else (1.0, ratio)
 
 
-def _daily_swing(daily_pnl: Mapping[str, float]) -> float:
-    values = list(daily_pnl.values())
+def _daily_swing(values: list[float]) -> float:
     if len(values) < 2:
         return 0.0
     mean = sum(values) / len(values)

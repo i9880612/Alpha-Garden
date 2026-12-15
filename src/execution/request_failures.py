@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from execution.runs import (
@@ -101,9 +101,15 @@ def remaining_automated_request_retry_seconds(
     run: AutomatedRunRecord,
     observed_at: datetime,
 ) -> float | None:
-    if run.retry_not_before is None:
+    if run.retry_not_before is not None:
+        retry_at = _timestamp(run.retry_not_before)
+    elif (run.last_request_status_code == 429 and run.last_request_failure_at
+          and run.last_request_retry_after_seconds):
+        # Reopening a failed plan renews its retry budget, not the platform quota.
+        retry_at = _timestamp(run.last_request_failure_at) + timedelta(
+            seconds=run.last_request_retry_after_seconds)
+    else:
         return None
-    retry_at = _timestamp(run.retry_not_before)
     remaining = (retry_at - observed_at).total_seconds()
     return remaining if remaining > 0 else None
 

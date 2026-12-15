@@ -13,7 +13,7 @@ from persistence.qualified_archive import initialize_qualified_archive_schema
 from persistence.pnl import initialize_pnl_schema
 from persistence.submission_checks import initialize_submission_check_schema
 from persistence.formula_ideas import initialize_formula_idea_schema
-from persistence.platform_retries import initialize_platform_retry_schema
+from persistence.platform_retries import BACKTEST_ATTEMPTED_SQL, initialize_platform_retry_schema
 from persistence.quality_research import initialize_quality_research_schema
 
 
@@ -23,6 +23,9 @@ BACKTEST_CANCELLED_BEFORE_SUBMISSION_SQL = (
     "status = 'failed' AND failure_code = 'automated_run_stopped_before_submission' "
     "AND submission_started_at IS NULL AND remote_id IS NULL AND platform_alpha_id IS NULL"
 )
+
+_TASK_SELECT = """SELECT t.*, p.retried_at AS platform_error_at
+                  FROM backtest_tasks t LEFT JOIN backtest_platform_retries p USING(task_id)"""
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +46,11 @@ class BacktestTaskRecord:
     finished_at: str | None
     failure_code: str | None
     failure_message: str | None
+    platform_error_at: str | None = None
+
+    @property
+    def was_attempted(self) -> bool:
+        return self.submission_started_at is not None or self.platform_error_at is not None
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,7 +119,7 @@ class BacktestSnapshot:
 def backtest_was_cancelled_before_submission(task: BacktestTaskRecord) -> bool:
     return (task.status == "failed"
             and task.failure_code == "automated_run_stopped_before_submission"
-            and task.submission_started_at is None
+            and not task.was_attempted
             and task.remote_id is None and task.platform_alpha_id is None)
 
 
@@ -484,7 +492,7 @@ def get_backtest_task(
     task_id: str,
 ) -> BacktestSnapshot | None:
     row = connection.execute(
-        "SELECT * FROM backtest_tasks WHERE task_id = ?",
+        _TASK_SELECT + " WHERE task_id = ?",
         (task_id,),
     ).fetchone()
     if row is None:
@@ -524,8 +532,7 @@ def list_backtest_tasks_by_platform_alpha_id(
     _require_text(account_scope, "backtest_account_scope_missing")
     _require_text(platform_alpha_id, "backtest_platform_alpha_id_invalid")
     rows = connection.execute(
-        """
-        SELECT * FROM backtest_tasks
+        _TASK_SELECT + """
         WHERE account_scope = ? AND platform_alpha_id = ?
         ORDER BY task_id
         """,
@@ -643,14 +650,14 @@ def list_backtest_tasks(
     scope = "" if task_ids is None else "WHERE task_id IN (SELECT value FROM json_each(?))"
     parameters = () if task_ids is None else (json.dumps(sorted(task_ids)),)
     rows = connection.execute(
-        f"SELECT * FROM backtest_tasks {scope} ORDER BY created_at, task_id", parameters,
+        _TASK_SELECT + f" {scope} ORDER BY created_at, task_id", parameters,
     ).fetchall()
     return tuple(_task_from_row(row) for row in rows)
 
 
 def list_started_backtest_task_ids(connection: sqlite3.Connection) -> frozenset[str]:
     return frozenset(row[0] for row in connection.execute(
-        "SELECT task_id FROM backtest_tasks WHERE submission_started_at IS NOT NULL"
+        f"SELECT task_id FROM backtest_tasks t WHERE {BACKTEST_ATTEMPTED_SQL}"
     ))
 
 
@@ -658,8 +665,7 @@ def list_active_backtest_tasks(
     connection: sqlite3.Connection,
 ) -> tuple[BacktestTaskRecord, ...]:
     rows = connection.execute(
-        """
-        SELECT * FROM backtest_tasks
+        _TASK_SELECT + """
         WHERE status IN ('created', 'submission_unknown', 'pending')
         ORDER BY created_at, task_id
         """
@@ -680,7 +686,7 @@ def list_completed_backtests(
         scope += " AND t.task_id IN (SELECT value FROM json_each(?))"
         parameters = (json.dumps(sorted(task_ids)),)
     tasks = connection.execute(
-        f"SELECT t.* FROM backtest_tasks t WHERE {scope} ORDER BY t.finished_at, t.task_id",
+        _TASK_SELECT + f" WHERE {scope} ORDER BY t.finished_at, t.task_id",
         parameters,
     ).fetchall()
     if not tasks:
@@ -1078,6 +1084,7 @@ def _task_from_row(row: sqlite3.Row) -> BacktestTaskRecord:
         finished_at=row["finished_at"],
         failure_code=row["failure_code"],
         failure_message=row["failure_message"],
+        platform_error_at=row["platform_error_at"],
     )
 
 

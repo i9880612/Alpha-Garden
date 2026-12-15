@@ -21,6 +21,76 @@ class AutomatedSubmissionTests(unittest.TestCase):
     def test_unavailable_pre_submission_detail_does_not_hold_the_queue(self):
         self._assert_pre_submission_wait_is_bounded("detail")
 
+    def test_automatic_confirmation_keeps_throttle_across_reconciliation(self):
+        run_id = self.fixture._prepare_run(automatic_submissions_enabled=True, max_pending_seconds=60)
+        clock = FakeTime("2026-08-30T00:01:31+08:00")
+        errors = []
+
+        class Limited(fixture.DriverClient):
+            def authenticate(self):
+                self.calls.append("authenticate")
+                self.authenticated = True
+
+            def fetch_alpha_detail(self, *, platform_alpha_id):
+                if self.formal_submission_ids and not errors:
+                    errors.append(clock.now())
+                    raise WorldQuantRequestError("detail", status_code=429, retryable=True,
+                                                 outcome_unknown=False, retry_after_seconds=600)
+                return super().fetch_alpha_detail(platform_alpha_id=platform_alpha_id)
+
+        client = Limited(self.fixture._accepted())
+        self.fixture._advance(client, minute=1)
+        self.fixture._prepare_backtests(run_id, ("rank(close)",), created_at="2026-08-30T00:01:30+08:00")
+
+        def run():
+            return run_automated_run(self.db, client, run_id, clock=clock.now, waiter=clock.wait)
+
+        self.assertEqual(run().run.stop_reason, "submission_reconciliation_required")
+        self.assertEqual(clock.now(), errors[0])
+        client.authenticated = False
+        clock.advance(599)
+        before = list(client.calls)
+        run()
+        self.assertEqual(client.calls, before)
+        clock.advance(1)
+        run()
+        self.assertEqual(len(client.formal_submission_ids), 1)
+        with open_database(self.db) as connection:
+            self.assertEqual(list_formal_submission_attempts(connection)[0].status, "submitted")
+
+    def test_automatic_confirmation_throttle_stops_on_request_budget(self):
+        run_id = self.fixture._prepare_run(automatic_submissions_enabled=True, max_pending_seconds=600)
+        clock = FakeTime("2026-08-30T00:01:31+08:00")
+        reads = []
+
+        class Limited(fixture.DriverClient):
+            def fetch_alpha_detail(self, *, platform_alpha_id):
+                if self.formal_submission_ids:
+                    reads.append(clock.now())
+                    raise WorldQuantRequestError("detail", status_code=429, retryable=True, outcome_unknown=False)
+                return super().fetch_alpha_detail(platform_alpha_id=platform_alpha_id)
+
+        client = Limited(self.fixture._accepted())
+        self.fixture._advance(client, minute=1)
+        self.fixture._prepare_backtests(run_id, ("rank(close)",), created_at="2026-08-30T00:01:30+08:00")
+        result = run_automated_run(self.db, client, run_id, clock=clock.now, waiter=clock.wait)
+        self.assertEqual(result.run.stop_reason, "submission_reconciliation_required")
+        self.assertEqual(len(client.formal_submission_ids), 1)
+        self.assertEqual(len(reads), 3)
+        self.assertTrue(all((b - a).total_seconds() >= 60 for a, b in zip(reads, reads[1:])))
+
+    def test_repeated_refusals_consume_automatic_post_retry_budget(self):
+        run_id = self.fixture._prepare_run(automatic_submissions_enabled=True, max_pending_seconds=600)
+        clock = FakeTime("2026-08-30T00:01:31+08:00")
+        client = fixture.DriverClient(self.fixture._accepted())
+        client.formal_submit_error = WorldQuantRequestError(
+            "worldquant_formal_submission_http_error", status_code=429, retryable=True, outcome_unknown=False)
+        self.fixture._advance(client, minute=1)
+        self.fixture._prepare_backtests(run_id, ("rank(close)",), created_at="2026-08-30T00:01:30+08:00")
+        result = run_automated_run(self.db, client, run_id, clock=clock.now, waiter=clock.wait)
+        self.assertEqual(result.run.stop_reason, "request_failure_limit_reached")
+        self.assertEqual(len(client.formal_submission_ids), 3)
+
     def test_automatic_post_throttle_defers_fresh_check_until_retry_after(self):
         run_id = self.fixture._prepare_run(automatic_submissions_enabled=True, max_pending_seconds=300)
         time = FakeTime("2026-08-30T00:01:31+08:00")

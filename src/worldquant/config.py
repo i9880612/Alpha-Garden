@@ -23,7 +23,7 @@ class WorldQuantConnectionSettings:
 
 
 def load_worldquant_connection_settings(
-    environment_path: str | Path,
+    environment_path: str | Path, *, expected: WorldQuantConnectionSettings | None = None,
 ) -> WorldQuantConnectionSettings:
     values = _read_environment_file(environment_path)
     account_scope = values.get("WQB_ACCOUNT_SCOPE", "").strip()
@@ -41,11 +41,14 @@ def load_worldquant_connection_settings(
         password=password or None,
         bearer_token=token or None,
     )
-    return WorldQuantConnectionSettings(
+    settings = WorldQuantConnectionSettings(
         account_scope=account_scope,
         base_url=base_url,
         credentials=credentials,
     )
+    if expected is not None and settings != expected:
+        raise ValueError("worldquant_connection_changed")
+    return settings
 
 
 def _read_environment_file(environment_path: str | Path) -> dict[str, str]:

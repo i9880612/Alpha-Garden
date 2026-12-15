@@ -289,6 +289,7 @@ def _validate_representatives(
         if (
             family_root_candidate_id not in families
             or candidate is None
+            or candidate.rejection_reasons
             or candidate.family_root_candidate_id != family_root_candidate_id
         ):
             raise ValueError("selection_family_representative_mismatch")

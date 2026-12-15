@@ -5,10 +5,11 @@ import logging
 import math
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from execution.pnl import PNL_REQUEST_PAUSE_SECONDS
 from execution.process_lock import exclusive_run_process
 from persistence.database import open_database
 from persistence.pnl import PnlSeriesRecord, pnl_capture_states, save_pnl_series
@@ -102,6 +103,8 @@ def sync_submitted_alphas(database_path, environment_path, *, policy=None,
             existing = pnl_capture_states(connection, account_scope=settings.account_scope,
                                           platform_alpha_ids=frozenset(item.platform_alpha_id for item in listed))
         captured = 0
+        pnl_policy = replace(policy, request_interval_seconds=max(
+            policy.request_interval_seconds, PNL_REQUEST_PAUSE_SECONDS))
         for item in listed:
             cached = existing.get(item.platform_alpha_id)
             if cached is not None and cached[0]:
@@ -114,7 +117,7 @@ def sync_submitted_alphas(database_path, environment_path, *, policy=None,
             error_code = None
             try:
                 observation = _read(lambda: client.fetch_pnl(
-                    platform_alpha_id=item.platform_alpha_id), policy, wait, client=client)
+                    platform_alpha_id=item.platform_alpha_id), pnl_policy, wait, client=client)
                 points, retry = observation.points, observation.retry_after_seconds
             except (WorldQuantRequestError, WorldQuantProtocolError) as exc:
                 # An exhausted account throttle must stop all later reads, not

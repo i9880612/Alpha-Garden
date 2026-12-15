@@ -31,6 +31,7 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
+from learning.pnl import pnl_increments
 from evaluation.yearly import assess_yearly_stability
 from generation.catalog import GenerationCatalog
 from generation.combo_enhancement import (
@@ -49,6 +50,7 @@ from generation.combo_enhancement import (
 from generation.ideas import COMBO_TEMPLATE_ID
 from generation.parser import FormulaSyntaxError, parse_formula
 from persistence.backtests import (
+    BACKTEST_CANCELLED_BEFORE_SUBMISSION_SQL,
     BacktestMutationRecord,
     BacktestSnapshot,
     list_backtest_yearly_stats,
@@ -98,9 +100,10 @@ def load_combo_enhancement_leaves(
         return ComboEnhancementPlan({})
     used_by_term: dict[str, set[str]] = defaultdict(set)
     for parent_id, before, after in connection.execute(
-        """SELECT m.parent_task_id, m.before, m.after FROM backtest_mutations m
-           JOIN backtest_tasks t ON t.task_id = m.child_task_id
-           WHERE t.account_scope = ? AND m.action = ?""", (account_scope, COMBO_ENHANCEMENT),
+        f"""SELECT m.parent_task_id, m.before, m.after FROM backtest_mutations m
+            JOIN backtest_tasks t ON t.task_id = m.child_task_id
+            WHERE t.account_scope = ? AND m.action = ?
+              AND NOT ({BACKTEST_CANCELLED_BEFORE_SUBMISSION_SQL})""", (account_scope, COMBO_ENHANCEMENT),
     ):
         term = added_companion_term(before, after)
         if term is not None:
@@ -207,18 +210,19 @@ def _stronger(first: BacktestMetrics | None, second_id: str, second: BacktestMet
     return (abs(first.sharpe), second_id) > (abs(second.sharpe), first_id)
 
 
-def _predicted(parent: Mapping[str, float], companion: Mapping[str, float], sign: int,
-               weight: float) -> dict[str, float]:
-    return {day: value + sign * weight * companion.get(day, 0.0) for day, value in parent.items()}
+def _predicted(parent: Mapping[tuple[str, str], float], companion: Mapping[tuple[str, str], float], sign: int,
+               weight: float) -> dict[tuple[str, str], float]:
+    return {day: value + sign * weight * companion[day]
+            for day, value in parent.items() if day in companion}
 
 
 class _ReferenceCurves:
     """Daily PnL curves tagged with their lineage, for a bounded correlation scan."""
 
     def __init__(self) -> None:
-        self._curves: list[tuple[str, dict[str, float], float, bool]] = []
+        self._curves: list[tuple[str, dict[tuple[str, str], float], float, bool]] = []
 
-    def add(self, daily: Mapping[str, float], root: str, *, submitted: bool = True) -> None:
+    def add(self, daily: Mapping[tuple[str, str], float], root: str, *, submitted: bool = True) -> None:
         """``submitted`` marks a curve that binds a merge too: submitted alphas and the
         children chosen this cycle (stored alphas of other lineages pass False)."""
         if len(daily) < _MIN_OVERLAP_DAYS:
@@ -229,7 +233,7 @@ class _ReferenceCurves:
         if norm > 0:
             self._curves.append((root, centered, norm, submitted))
 
-    def distinct(self, daily: Mapping[str, float], root: str, *, merge: bool = False) -> bool:
+    def distinct(self, daily: Mapping[tuple[str, str], float], root: str, *, merge: bool = False) -> bool:
         """False if any curve of another lineage correlates at the line or above.
 
         A merge is held only to submitted alphas and this cycle's children: it aims above
@@ -247,8 +251,12 @@ class _ReferenceCurves:
         for other_root, other, other_norm, submitted in self._curves:
             if other_root == root or (merge and not submitted):
                 continue
-            dot = sum(value * other.get(day, 0.0) for day, value in centered.items())
-            if dot / (norm * other_norm) >= MAX_CROSS_LINEAGE_CORRELATION:
+            if centered.keys() == other.keys():
+                dot = sum(value * other[day] for day, value in centered.items())
+                correlation = dot / (norm * other_norm)
+            else:
+                correlation = _correlation(centered, other)
+            if correlation is not None and correlation >= MAX_CROSS_LINEAGE_CORRELATION:
                 return False
         return True
 
@@ -323,7 +331,7 @@ def _merge_sources(connection: sqlite3.Connection, account_scope: str, lineage
 
     def _stable_tier(task_id: str) -> int:
         stability = stabilities.get(task_id)
-        return 0 if (stability is not None and not stability.submission_stable) else 1
+        return 0 if (stability is not None and not stability.companion_stable) else 1
 
     peaks: dict[str, str] = {}
     for row in sorted(rows, key=lambda row: (-_stable_tier(row[0]), -abs(row[4]), -abs(row[3]), row[2])):
@@ -335,7 +343,7 @@ def _merge_sources(connection: sqlite3.Connection, account_scope: str, lineage
     sources: dict[str, tuple[EnhancementSignal, str]] = {}
     for task_id, formula, alpha_id, sharpe, fitness, returns, turnover, _ in rows:
         stability = stabilities.get(task_id)
-        if stability is not None and not stability.submission_stable:
+        if stability is not None and not stability.companion_stable:
             continue
         daily = series.get(alpha_id)
         if not daily:
@@ -405,20 +413,17 @@ def _companions(
     return tuple(available)
 
 
-def _daily_series(connection, account_scope, alpha_ids) -> dict[str, dict[str, float]]:
+def _daily_series(connection, account_scope, alpha_ids) -> dict[str, dict[tuple[str, str], float]]:
     if not alpha_ids:
         return {}
     return {
-        record.platform_alpha_id: {
-            record.points[i][0]: record.points[i][1] - record.points[i - 1][1]
-            for i in range(1, len(record.points))
-        }
+        record.platform_alpha_id: pnl_increments(record.points)
         for record in list_pnl_series(connection, platform_alpha_ids=alpha_ids, account_scope=account_scope)
         if record.points
     }
 
 
-def _correlation(first: Mapping[str, float], second: Mapping[str, float]) -> float | None:
+def _correlation(first: Mapping[tuple[str, str], float], second: Mapping[tuple[str, str], float]) -> float | None:
     days = sorted(set(first) & set(second))
     if len(days) < _MIN_OVERLAP_DAYS:
         return None

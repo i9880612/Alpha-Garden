@@ -5,7 +5,9 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import Future
-from datetime import date
+from datetime import UTC, date, datetime
+
+from persistence.submissions import next_formal_check_due
 
 
 # Cached views opened recently are recomputed in the background once the database has
@@ -15,8 +17,11 @@ WARM_RECENT_SECONDS = 600.0
 
 
 class ConsoleEvents:
-    def __init__(self, paths, jobs):
+    def __init__(self, paths, jobs, *, clock=lambda: datetime.now(UTC)):
         self.paths, self.jobs = paths, jobs
+        self._clock = clock
+        self._next_check = None
+        self._last_observed = None
         self._condition = threading.Condition()
         self._stop = threading.Event()
         self._versions = {"database": 0, "jobs": 0, "session": 0}
@@ -154,6 +159,7 @@ class ConsoleEvents:
                 self._connection = sqlite3.connect(
                     self.paths.database.resolve().as_uri() + "?mode=ro", uri=True,
                     timeout=1, isolation_level=None, check_same_thread=False)
+                self._connection.row_factory = sqlite3.Row
                 self._connection.execute("PRAGMA query_only=ON")
                 self._identity = identity
             database = (identity, self._connection.execute("PRAGMA data_version").fetchone()[0])
@@ -176,6 +182,19 @@ class ConsoleEvents:
                 changed.update(("database", "session"))
             if current[2] != previous[2]:
                 changed.add("jobs")
+        now = self._clock()
+        if ((self._next_check is not None and now >= self._next_check)
+                or (self._last_observed is not None and now < self._last_observed)):
+            changed.add("database")
+        self._last_observed = now
+        if previous is None or "database" in changed:
+            self._next_check = None
+            if self._connection is not None:
+                try:
+                    self._next_check = next_formal_check_due(self._connection, now)
+                except (sqlite3.Error, ValueError):
+                    # Without a readable submission schema we cannot cache timed eligibility.
+                    self._next_check = now
         if changed:
             self._changed_at = time.monotonic()
             self._cached = {path: value for path, value in self._cached.items()

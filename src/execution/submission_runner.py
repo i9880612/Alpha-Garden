@@ -91,6 +91,7 @@ def submit_queued_alphas(
     clock: Clock | None = None,
     waiter: Waiter | None = None,
     client_factory: ClientFactory | None = None,
+    expected_settings: WorldQuantConnectionSettings | None = None,
     source: str = "queue",
     grade: str | None = None,
     selected_task_id: str | None = None,
@@ -103,7 +104,7 @@ def submit_queued_alphas(
     def checked_clock() -> datetime:
         return _aware_time(current_time())
     wait = waiter or time.sleep
-    settings = load_worldquant_connection_settings(environment_path)
+    settings = load_worldquant_connection_settings(environment_path, expected=expected_settings)
     make_client = client_factory or _default_client_factory
     client = make_client(settings)
     with exclusive_run_process(database_path):
@@ -125,7 +126,16 @@ def submit_queued_alphas(
                 if (selected_task_id is None or item.task_id == selected_task_id)
                 and (only_task_ids is None or item.task_id in only_task_ids)
             )
-            needs_recovery = bool(list_active_automated_runs(connection)) or any(
+            active_runs = list_active_automated_runs(connection)
+            if any(run.account_scope != settings.account_scope for run in active_runs):
+                raise ValueError("automated_run_account_scope_mismatch")
+            if not queued_task_ids and not any(a.requires_resume for a in attempts):
+                return _completion(
+                    database_path, account_scope=settings.account_scope, authorized_task_ids=frozenset(),
+                    initial_queue_count=0, step_count=0, platform_request_count=0,
+                    authentication_performed=False, max_submissions=max_submissions, source=source,
+                )
+            needs_recovery = bool(active_runs) or any(
                 task.account_scope == settings.account_scope
                 and task.status in {"created", "pending"}
                 for task in list_active_backtest_tasks(connection)
@@ -264,7 +274,7 @@ def run_submission_queue(
     )
     step_count = 0
     platform_request_count = 0
-    consecutive_read_failures = 0
+    consecutive_request_failures = 0
     # Freeze retry authority at command entry. A timeout cannot renew its own budget.
     restart_ids = {a.task_id for a in attempts if a.can_restart_check and a.task_id in authorized_task_ids}
     finished_ids = set()
@@ -284,16 +294,17 @@ def run_submission_queue(
                 authorized_task_ids=frozenset(authorized_task_ids - finished_ids),
                 restart_ids=frozenset(restart_ids),
                 allow_expired_confirmation=bool(expired_reconciliation_task_ids),
+                request_failure_count=consecutive_request_failures,
                 source=source,
             )
         except WorldQuantRequestError as exc:
-            consecutive_read_failures += 1
+            consecutive_request_failures += 1
             step_count += 1
             platform_request_count += 1
             handled = _handle_manual_request_failure(
                 database_path, account_scope=account_scope,
                 authorized_task_ids=frozenset(authorized_task_ids - restart_ids), error=exc,
-                failure_count=consecutive_read_failures,
+                failure_count=consecutive_request_failures,
                 observed_at=_aware_time(current_time()),
             )
             if handled is None:
@@ -301,7 +312,7 @@ def run_submission_queue(
             task_id, delay = handled
             if delay is None:
                 progress.observe(task_id, unclaimed_retries=frozenset(restart_ids))
-                consecutive_read_failures = 0
+                consecutive_request_failures = 0
                 continue
             logging.getLogger("execution.progress").info(
                 "请求暂未成功（%s），%g 秒后重试" if exc.status_code == 429 else
@@ -322,7 +333,12 @@ def run_submission_queue(
             if advanced.action in {"formal_submission_check_timeout", "formal_submission_deferred"}:
                 finished_ids.add(advanced.task_id)
         if advanced.platform_request_performed:
-            consecutive_read_failures = 0
+            # A fresh check is mandatory after a refused POST. Its success
+            # does not restore the POST retry budget.
+            if advanced.action == "formal_submission_confirmation_retry":
+                consecutive_request_failures += 1
+            elif advanced.action != "formal_submission_check_passed":
+                consecutive_request_failures = 0
             platform_request_count += 1
             if advanced.task_id is not None:
                 expired_reconciliation_task_ids.discard(advanced.task_id)
@@ -502,6 +518,7 @@ def submit_ranked_alphas(
     clock: Clock | None = None,
     waiter: Waiter | None = None,
     client_factory: ClientFactory | None = None,
+    expected_settings: WorldQuantConnectionSettings | None = None,
 ) -> SubmissionQueueCompletion:
     """Submit the best currently submittable formula, ask again, until enough succeed.
 
@@ -513,11 +530,11 @@ def submit_ranked_alphas(
     _validate_max_submissions(max_submissions)
     if max_submissions is None:
         raise ValueError("提交数量必须为正整数。")
-    settings = load_worldquant_connection_settings(environment_path)
+    settings = load_worldquant_connection_settings(environment_path, expected=expected_settings)
     make_client = client_factory or _default_client_factory
     client = make_client(settings)
     shared = {"poll_interval_seconds": poll_interval_seconds, "clock": clock, "waiter": waiter,
-              "client_factory": lambda _settings: client}
+              "client_factory": lambda _settings: client, "expected_settings": settings}
     if minimum_grade not in RANKED_GRADES:
         raise ValueError("formal_submission_grade_filter_invalid")
     _validate_poll_interval(poll_interval_seconds)

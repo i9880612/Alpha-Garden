@@ -18,7 +18,7 @@ from execution.backtest_reconciliation import (
 )
 from execution.driver import advance_automated_run
 from execution.progress import RunProgress
-from execution.pnl import PNL_CAPTURE_ACTIONS
+from execution.pnl import PNL_CAPTURE_ACTIONS, PNL_REQUEST_PAUSE_SECONDS
 from execution.run_recovery import advance_stopped_run_backtest, advance_stopped_run_check, remaining_stopped_run_seconds
 from execution.submission_checks import advance_deferred_submission_check
 from execution.request_failures import (
@@ -52,7 +52,6 @@ from worldquant.client import WorldQuantClient, WorldQuantRequestError
 Clock = Callable[[], datetime]
 Waiter = Callable[[float], None]
 
-_PNL_REQUEST_PAUSE_SECONDS = 2.0
 _PNL_REQUEST_ACTIONS = PNL_CAPTURE_ACTIONS | {
     "seed_evidence_captured", "recovery_evidence_captured", "recovery_evidence_pending",
 }
@@ -130,6 +129,18 @@ def run_automated_run(
                     )
                     and automated_run_has_submission_unknown(connection, run.run_id)
                 )
+                if formal_reconciliation_required and (
+                    initial_run.status != "failed" or any(
+                        a.status in FORMAL_SUBMISSION_UNRESOLVED_STATUSES
+                        and a.retry_not_before and datetime.fromisoformat(a.retry_not_before) > observed
+                        for a in list_formal_submission_attempts(connection, run_id=run.run_id)
+                    )
+                ):
+                    return _completion(
+                        database_path, run, step_count=step_count,
+                        platform_request_count=platform_request_count,
+                        authentication_performed=authentication_performed,
+                    )
             if formal_reconciliation_required:
                 if not client.authenticated:
                     client.authenticate()
@@ -256,7 +267,7 @@ def run_automated_run(
                                        platform_request_count=platform_request_count,
                                        authentication_performed=authentication_performed)
                 if recovered.action in PNL_CAPTURE_ACTIONS:
-                    wait(max(_PNL_REQUEST_PAUSE_SECONDS, poll_interval_seconds, recovered.retry_after_seconds or 0.0))
+                    wait(max(PNL_REQUEST_PAUSE_SECONDS, poll_interval_seconds, recovered.retry_after_seconds or 0.0))
                     continue
             wait(poll_interval_seconds)
             continue
@@ -314,7 +325,7 @@ def run_automated_run(
                 step_count += 1
                 platform_request_count += int(recovered.platform_request_performed)
                 if recovered.action in PNL_CAPTURE_ACTIONS:
-                    wait(max(_PNL_REQUEST_PAUSE_SECONDS, poll_interval_seconds, recovered.retry_after_seconds or 0.0))
+                    wait(max(PNL_REQUEST_PAUSE_SECONDS, poll_interval_seconds, recovered.retry_after_seconds or 0.0))
                     continue
             observed = _aware_time(current_time())
             if run.status == "running" and advance_deferred_submission_check(
@@ -374,7 +385,7 @@ def run_automated_run(
             # Account request pacing must not be shortened by a ready peer or
             # its pending deadline. Deadlines remain unchanged and are checked
             # again after the pause; no HTTP request is made during this wait.
-            wait(max(_PNL_REQUEST_PAUSE_SECONDS, poll_interval_seconds, advance.retry_after_seconds or 0.0))
+            wait(max(PNL_REQUEST_PAUSE_SECONDS, poll_interval_seconds, advance.retry_after_seconds or 0.0))
         elif advance.retry_after_seconds is not None:
             _wait_until_next_step(
                 database_path,

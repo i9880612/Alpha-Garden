@@ -107,7 +107,8 @@ def load_research_feedback(connection, run_id: str, *, observed_at: datetime) ->
                   or mutation.action in SELF_CORRELATION_REPAIR_FAMILIES else "mutation")
         count = counts.setdefault(source, Counter())
         count["planned"] += 1
-        if task.submission_started_at is None or datetime.fromisoformat(task.submission_started_at) > observed_at:
+        if not any(at and datetime.fromisoformat(at) <= observed_at
+                   for at in (task.submission_started_at, task.platform_error_at)):
             continue
         count["attempted"] += 1
         if task.status == "failed":

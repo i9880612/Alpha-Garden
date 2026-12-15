@@ -1,4 +1,4 @@
-import { createContext, useContext, useRef, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 import { postJson, type JobRequest, type Jobs, type Session } from "./console";
 import { useApi } from "./use-api";
 import { useConsoleEvents } from "./use-events";
@@ -12,8 +12,19 @@ export function useConsoleConnection() {
   const [actionError, setActionError] = useState<string | null>(null);
   const pendingRequest = useRef<{ body: string; id: string } | null>(null);
   const requestInFlight = useRef(false);
-  const awaitingJob = acceptedJob !== null && acceptedJob.sessionToken === session.data?.csrf_token
-    && !jobs.data?.items.some(job => job.id === acceptedJob.id);
+  const observed = acceptedJob !== null && jobs.data?.items.some(job => job.id === acceptedJob.id);
+  const changedSession = acceptedJob !== null && !!session.data && acceptedJob.sessionToken !== session.data.csrf_token;
+  // Acknowledgement is permanent even after other tabs push this job out of the history.
+  if (observed || changedSession) setAcceptedJob(null);
+  const awaitingJob = acceptedJob !== null && !observed && !changedSession;
+  useEffect(() => {
+    if (!acceptedJob || !awaitingJob) return;
+    const timer = window.setTimeout(() => {
+      setAcceptedJob(null);
+      setActionError("console_job_receipt_missing");
+    }, 30_000);
+    return () => window.clearTimeout(timer);
+  }, [acceptedJob, awaitingJob]);
   const act = async (path: string, request: unknown) => {
     if (!session.data || requestInFlight.current || awaitingJob) return;
     if (path === "/api/jobs" && jobs.data?.busy) return;
@@ -39,6 +50,7 @@ export function useConsoleConnection() {
     }
   };
   return { session, jobs, events, pending: pending || awaitingJob, actionError,
+    awaitingJobId: awaitingJob ? acceptedJob.id : null,
     canOperate: events.connected && !!session.data?.ready && !session.data.read_only && !jobs.error && !!jobs.data && !jobs.data.busy && !pending && !awaitingJob,
     start: (request: JobRequest) => act("/api/jobs", request), stop: (id: string) => act("/api/jobs/stop", { job_id: id }) };
 }

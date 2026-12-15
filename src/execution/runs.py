@@ -4,7 +4,7 @@ import json
 import math
 import sqlite3
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 
@@ -312,6 +312,7 @@ def prepare_automated_run(
             _require_no_unresolved_external_backtests(
                 connection,
                 account_scope,
+                observed_at=datetime.fromisoformat(created_at),
             )
         result = create_automated_run(connection, record)
         create_run_allocation(connection, RunAllocationRecord(
@@ -351,6 +352,7 @@ def start_automated_run(
             _require_no_unresolved_external_backtests(
                 connection,
                 record.account_scope,
+                observed_at=datetime.fromisoformat(started_at),
                 excluded_task_ids=linked_task_ids,
             )
         updated = replace(record, status="running", started_at=started_at)
@@ -685,7 +687,9 @@ def retire_previous_automated_runs(
         active = list_active_automated_runs(connection)
         if any(run.account_scope != account_scope for run in active):
             raise ValueError("automated_run_account_scope_mismatch")
-        if account_has_active_formal_submission(connection, account_scope):
+        if account_has_active_formal_submission(
+            connection, account_scope, observed_at=datetime.fromisoformat(observed_at),
+        ):
             raise ValueError("automated_run_formal_submission_reconciliation_required")
         for run in active:
             if run.status == "created":
@@ -717,6 +721,7 @@ def _require_no_unresolved_external_backtests(
     connection: sqlite3.Connection,
     account_scope: str,
     *,
+    observed_at: datetime | None = None,
     excluded_task_ids: frozenset[str] = frozenset(),
 ) -> None:
     unresolved = []
@@ -732,7 +737,7 @@ def _require_no_unresolved_external_backtests(
         raise ValueError("automated_run_backtest_reconciliation_required")
     if account_has_active_formal_submission(
         connection,
-        account_scope,
+        account_scope, observed_at=observed_at or datetime.now(UTC),
     ):
         raise ValueError("automated_run_formal_submission_reconciliation_required")
 
@@ -1047,22 +1052,27 @@ def record_automated_request_failure(
                 finished_at=observed_at,
                 stop_reason=stop_reason,
             )
-        else:
-            retry_not_before = observed + timedelta(seconds=retry_after_seconds)
-            updated = replace(
-                record,
-                request_failure_count=failure_count,
-                retry_not_before=retry_not_before.isoformat(),
-                last_request_failure_code=error_code,
-                last_request_status_code=status_code,
-                last_request_failure_at=observed_at,
-                last_request_retry_after_seconds=retry_after_seconds,
-            )
-        return replace_automated_run(
-            connection,
-            updated,
-            expected_status="running",
+            return replace_automated_run(connection, updated, expected_status="running")
+        return schedule_automated_request_retry(
+            connection, record, observed=observed, retry_after_seconds=retry_after_seconds,
+            error_code=error_code, status_code=status_code,
         )
+
+
+def schedule_automated_request_retry(
+    connection: sqlite3.Connection, run: AutomatedRunRecord, *, observed: datetime,
+    retry_after_seconds: float, error_code: str, status_code: int | None,
+) -> AutomatedRunRecord:
+    """Persist an authorized retry in the transaction that recorded the failed request."""
+    return replace_automated_run(connection, replace(
+        run,
+        request_failure_count=run.request_failure_count + 1,
+        retry_not_before=(observed + timedelta(seconds=retry_after_seconds)).isoformat(),
+        last_request_failure_code=error_code,
+        last_request_status_code=status_code,
+        last_request_failure_at=observed.isoformat(),
+        last_request_retry_after_seconds=retry_after_seconds,
+    ), expected_status="running")
 
 
 def clear_automated_request_failures(

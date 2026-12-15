@@ -25,6 +25,7 @@ from persistence.catalog import (
     replace_platform_operators,
 )
 from persistence.database import open_database
+from persistence.submissions import list_formal_submission_attempts
 from persistence.backtests import get_backtest_task
 from persistence.catalog_downloads import (
     CatalogDownloadScope, CatalogFieldPage, list_catalog_field_pages,
@@ -139,8 +140,7 @@ def refresh_operator_catalog(
             previous = {record.operator_name for record in list_operator_catalog(connection)}
         client = (client_factory or _default_client_factory)(settings)
         wait = waiter or time.sleep
-        _with_retry(client.authenticate, policy=policy, waiter=wait)
-        operators = _with_retry(client.fetch_operators, policy=policy, waiter=wait)
+        operators = _with_retry(client, client.fetch_operators, policy=policy, waiter=wait)
         observed_at = _aware_time((clock or _utc_now)()).isoformat()
         records = tuple(_operator_record(operator, synced_at=observed_at) for operator in operators)
         with open_database(path) as connection:
@@ -194,9 +194,9 @@ def refresh_generation_catalog(
 
         make_client = client_factory or _default_client_factory
         client = make_client(connection_settings)
-        client.authenticate()
         fields = _fetch_all_fields(path, client, scope, policy=policy, waiter=wait, clock=current_time)
         operators = _with_retry(
+            client,
             client.fetch_operators,
             policy=policy,
             waiter=wait,
@@ -258,7 +258,7 @@ def _fetch_all_fields(
     logger = logging.getLogger("execution.progress")
     if saved_pages:
         last = saved_pages[-1]
-        boundary = _with_retry(lambda: client.fetch_data_field_page(
+        boundary = _with_retry(client, lambda: client.fetch_data_field_page(
             context=context, limit=last.page_size, offset=last.offset), policy=policy, waiter=waiter)
         if (boundary.total_count != expected_total
                 or tuple(field.field_id for field in boundary.fields) != tuple(field.field_id for field in last.fields)):
@@ -270,6 +270,7 @@ def _fetch_all_fields(
             waiter(float(policy.page_interval_seconds))
     while expected_total is None or len(fields) < expected_total:
         page = _with_retry(
+            client,
             lambda: client.fetch_data_field_page(
                 context=context,
                 limit=policy.page_size,
@@ -321,6 +322,7 @@ def _validate_field_page(page: CatalogFieldPage, *, offset: int, expected_total:
 
 
 def _with_retry(
+    client: WorldQuantClient,
     operation: Callable[[], _T],
     *,
     policy: CatalogRefreshPolicy,
@@ -328,6 +330,8 @@ def _with_retry(
 ) -> _T:
     for attempt in range(1, policy.max_attempts + 1):
         try:
+            if not client.authenticated:
+                client.authenticate()
             return operation()
         except WorldQuantRequestError as exc:
             if not exc.retryable or attempt == policy.max_attempts:
@@ -385,7 +389,8 @@ def _operator_record(
 
 
 def require_catalog_refresh_allowed(connection) -> None:
-    if list_active_automated_runs(connection):
+    if (list_active_automated_runs(connection)
+            or any(attempt.requires_resume for attempt in list_formal_submission_attempts(connection))):
         raise ValueError("catalog_refresh_bound_run_exists")
     for run in list_submission_reconciliation_runs(connection):
         if automated_run_has_unresolved_formal_submission(connection, run.run_id) or any(

@@ -10,6 +10,11 @@ from __future__ import annotations
 import sqlite3
 
 
+# Applies to a backtest_tasks row aliased as t, including the gap before a resend.
+BACKTEST_ATTEMPTED_SQL = """(t.submission_started_at IS NOT NULL OR EXISTS (
+    SELECT 1 FROM backtest_platform_retries p WHERE p.task_id = t.task_id))"""
+
+
 def initialize_platform_retry_schema(connection: sqlite3.Connection) -> None:
     connection.execute("""CREATE TABLE IF NOT EXISTS backtest_platform_retries (
         task_id TEXT PRIMARY KEY REFERENCES backtest_tasks(task_id),

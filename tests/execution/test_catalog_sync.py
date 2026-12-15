@@ -187,6 +187,20 @@ class CatalogRefreshTests(unittest.TestCase):
             for table, count in table_counts.items():
                 self.assertEqual(connection.execute('SELECT count(*) FROM "'+table+'"').fetchone()[0], count)
 
+    def test_temporary_reauthentication_failure_retries_login_before_catalog_get(self):
+        from tests.worldquant.test_client import FakeExecutor, WorldQuantClientTests
+
+        response = WorldQuantClientTests._response
+        transport = FakeExecutor(response(201, {}), response(401, {}), response(503, {}),
+                                 response(201, {}), response(200, [
+                                     {"name": "rank", "definition": "rank(x)", "scope": ["REGULAR"]}]))
+        client = WorldQuantClientTests._client(transport)
+        waits = []
+        refresh_operator_catalog(self.database_path, self.environment_path,
+                                 client_factory=lambda _: client, waiter=waits.append)
+        self.assertEqual([r.method for r in transport.requests], ["POST", "GET", "POST", "POST", "GET"])
+        self.assertEqual(len(waits), 1)
+
     def test_operator_refresh_failure_keeps_previous_catalog_and_retry_is_bounded(self):
         error = WorldQuantRequestError("temporary", status_code=503, retryable=True, outcome_unknown=False)
         invalid = replace(self._operator("rank"), scope=("COMBO",))

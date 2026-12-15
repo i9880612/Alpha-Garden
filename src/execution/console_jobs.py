@@ -10,6 +10,7 @@ from dataclasses import asdict
 from datetime import UTC, datetime
 from uuid import uuid4
 
+from worldquant.config import load_worldquant_connection_settings
 from execution.code_version import source_fingerprint
 from execution.launch import launch_automated_run, resume_automated_run
 from execution.progress import LOGGER_NAME
@@ -58,7 +59,7 @@ class ConsoleJobs:
             # Validate before creating a worker or touching a running research plan.
             if request["kind"] == "run":
                 self.reader.settings()
-            account = self.reader.account_scope
+            settings = load_worldquant_connection_settings(self.reader.paths.environment)
             self.reader.runs()
             if request["kind"] == "submit" and "task_id" in request:
                 self.reader.require_selected_submission(request["task_id"], request.get("source", "optimization"))
@@ -67,13 +68,13 @@ class ConsoleJobs:
                 if not run["can_resume"]:
                     raise ValueError("console_run_not_resumable")
             job = {"id": str(uuid4()), "request_id": request_id, "request": dict(request),
-                   "account_scope": account, "status": "running", "created_at": _now(),
+                   "account_scope": settings.account_scope, "status": "running", "created_at": _now(),
                    "finished_at": None, "run_id": request.get("run_id"), "result": None,
                    "error": None, "progress": None, "logs": deque(maxlen=500)}
             self._jobs.append(job)
             self._revision += 1
             self._stop.clear()
-            self._thread = threading.Thread(target=self._work, args=(job,), name="console-operation", daemon=False)
+            self._thread = threading.Thread(target=self._work, args=(job, settings), name="console-operation", daemon=False)
             self._thread.start()
             return job["id"]
 
@@ -111,7 +112,7 @@ class ConsoleJobs:
         if self._stop.wait(seconds):
             raise AutomatedRunPaused()
 
-    def _work(self, job):
+    def _work(self, job, settings):
         owner = threading.get_ident()
         jobs = self
         class ProgressHandler(logging.Handler):
@@ -133,7 +134,7 @@ class ConsoleJobs:
         logger.addHandler(handler)
         logger.setLevel(logging.INFO)
         try:
-            result = self._execute(job)
+            result = self._execute(job, settings)
             with self._lock:
                 job["result"] = result
                 job["status"] = "completed" if result["completed"] else "needs_attention"
@@ -165,9 +166,9 @@ class ConsoleJobs:
                 job["finished_at"] = _now()
                 self._revision += 1
 
-    def _execute(self, job):
+    def _execute(self, job, settings):
         paths, request = self.reader.paths, job["request"]
-        common = {"clock": self._clock, "waiter": self._wait}
+        common = {"clock": self._clock, "waiter": self._wait, "expected_settings": settings}
         if request["kind"] == "submit" and request.get("grade") == "RANKED":
             completion = submit_ranked_alphas(paths.database, paths.environment, max_submissions=request["count"],
                                               minimum_grade=request["minimum_grade"], **common)

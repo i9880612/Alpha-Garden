@@ -166,6 +166,90 @@ class SubmissionClient:
 
 
 class SubmissionQueueRunnerTests(unittest.TestCase):
+    def test_empty_submission_preserves_paused_plan(self):
+        from execution.runs import set_automated_run_paused
+
+        run, tasks = self._interrupted_run()
+        set_automated_run_paused(self.database_path, run.run_id, paused=True)
+        time = FakeTime("2026-09-04T02:00:00+00:00")
+        client = SubmissionClient({})
+        for options in ({}, {"source": "qualified_archive", "grade": "GOOD"}):
+            self.assertTrue(self._submit(client, time, **options).completed)
+            with open_database(self.database_path) as connection:
+                self.assertEqual(get_automated_run(connection, run.run_id).stop_reason, "user_paused")
+                self.assertEqual(get_backtest_task(connection, tasks[2].task.task_id).task.status, "created")
+            self.assertFalse(client.calls)
+
+    def test_confirmation_denial_and_long_throttle_only_allow_later_reconciliation(self):
+        from execution.catalog_sync import require_catalog_refresh_allowed
+
+        _, formulas = self._completed_run(("rank(close)",), max_pending_seconds=10)
+        time = FakeTime("2026-09-04T01:00:00+00:00")
+        confirmations = []
+
+        class Client(SubmissionClient):
+            def fetch_alpha_detail(self, *, platform_alpha_id):
+                if self.posted_ids and status:
+                    confirmations.append(time.now())
+                    raise WorldQuantRequestError("detail", status_code=status, retryable=status == 429,
+                                                 outcome_unknown=False, retry_after_seconds=header)
+                return super().fetch_alpha_detail(platform_alpha_id=platform_alpha_id)
+
+        client = Client(formulas)
+        for index, (status, header) in enumerate(((401, None), (403, None), (429, None), (429, 600)), 1):
+            before = time.now()
+            result = self._submit(client, time)
+            self.assertEqual((result.unresolved_count, result.failed_count), (1, 0))
+            self.assertEqual(len(confirmations), index)
+            self.assertLessEqual((time.now() - before).total_seconds(), 10)
+            with open_database(self.database_path) as connection:
+                with self.assertRaisesRegex(ValueError, "catalog_refresh_bound_run_exists"):
+                    require_catalog_refresh_allowed(connection)
+            if status == 429:
+                time.wait((header or 60) - 1)
+                fresh = SubmissionClient(formulas)
+                with self.assertRaises(WorldQuantRequestError):
+                    self._submit(fresh, time)
+                self.assertFalse(fresh.calls)
+                time.wait(1)
+        status = None
+        self.assertEqual(self._submit(client, time).submitted_count, 1)
+        self.assertEqual(len(client.posted_ids), 1)
+
+    def test_confirmation_reads_stop_at_request_limit_even_with_time_remaining(self):
+        _, formulas = self._completed_run(("rank(close)", "rank(open)"), max_pending_seconds=600)
+        time = FakeTime("2026-09-04T01:00:00+00:00")
+        reads = []
+
+        class Unavailable(SubmissionClient):
+            def fetch_alpha_detail(self, *, platform_alpha_id):
+                if self.posted_ids:
+                    reads.append(time.now())
+                    raise WorldQuantRequestError("temporary", status_code=503, retryable=True,
+                                                 outcome_unknown=False)
+                return super().fetch_alpha_detail(platform_alpha_id=platform_alpha_id)
+
+        client = Unavailable(formulas)
+        result = self._submit(client, time)
+        self.assertEqual((result.unresolved_count, result.remaining_queue_count), (1, 1))
+        self.assertEqual(len(client.posted_ids), 1)
+        self.assertEqual(len(reads), 3)
+        self.assertEqual([(b - a).total_seconds() for a, b in zip(reads, reads[1:])], [5, 10])
+
+    def test_successful_rechecks_do_not_renew_post_retry_budget(self):
+        _, formulas = self._completed_run(("rank(close)",), max_pending_seconds=600)
+        posts = []
+
+        class Limited(SubmissionClient):
+            def submit_formal_alpha(self, *, platform_alpha_id):
+                posts.append(platform_alpha_id)
+                raise WorldQuantRequestError("worldquant_formal_submission_http_error",
+                                             status_code=429, retryable=True, outcome_unknown=False)
+
+        with self.assertRaises(WorldQuantRequestError):
+            self._submit(Limited(formulas), FakeTime("2026-09-04T01:00:00+00:00"))
+        self.assertEqual(len(posts), 3)
+
     def test_ranked_timeout_keeps_peak_and_continues_other_lineages(self):
         from execution.submission_runner import submit_ranked_alphas
         from execution.submission_queue import list_submission_candidates
@@ -308,7 +392,33 @@ class SubmissionQueueRunnerTests(unittest.TestCase):
             self._submit(client, clock)
         self.assertEqual(caught.exception.retry_after_seconds, 80)
         self.assertEqual(client.calls, [])
+        from execution.runs import retire_previous_automated_runs
+        from execution.submission_queue import list_submission_candidates
+        from alpha_garden.web_events import ConsoleEvents
+        from execution.console import ConsolePaths
+        from execution.console_jobs import ConsoleJobs
+        from execution.console import ConsoleReader
+        paths = ConsolePaths(self.database_path, POLICY_PATH, POLICY_PATH.with_name("run.default.json"),
+                             self.environment_path)
+        events = ConsoleEvents(paths, ConsoleJobs(ConsoleReader(paths), read_only=True), clock=clock.now)
+        self.addCleanup(events.close)
+
+        def candidates():
+            with open_database(self.database_path) as connection:
+                return len(list_submission_candidates(connection, account_scope="group-account",
+                                                       source="queue", observed_at=clock.now()))
+
+        def read():
+            return events.read_current("/queue", "database", candidates, cache=True)
+
+        self.assertEqual(read(), 1)
+        with self.assertRaisesRegex(ValueError, "automated_run_formal_submission_reconciliation_required"):
+            retire_previous_automated_runs(self.database_path, account_scope="group-account",
+                                           observed_at=clock.now().isoformat())
         clock.wait(80)
+        self.assertEqual(read(), 2)
+        retire_previous_automated_runs(self.database_path, account_scope="group-account",
+                                       observed_at=clock.now().isoformat())
         from execution.submission_runner import submit_ranked_alphas
         result = submit_ranked_alphas(self.database_path, self.environment_path, max_submissions=2,
             clock=clock.now, waiter=clock.wait, client_factory=lambda _: client)

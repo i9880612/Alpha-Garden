@@ -147,7 +147,7 @@ class ConsoleReader:
                          "inflight")
                 groups[group].append(row)
             if execution == "started":
-                rows = [row for row in rows if row.get("submission_started_at") is not None]
+                rows = [row for row in rows if row.get("attempted")]
             elif execution != "all":
                 rows = groups[execution]
             if search:

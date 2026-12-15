@@ -273,15 +273,11 @@ def _are_additive_inverses(left: Expression, right: Expression) -> bool:
     ) or (
         isinstance(left, Call)
         and left.operator == "reverse"
-        and len(left.arguments) == 1
-        and left.arguments[0].name is None
-        and left.arguments[0].value == right
+        and _known_call_values(left) == (right,)
     ) or (
         isinstance(right, Call)
         and right.operator == "reverse"
-        and len(right.arguments) == 1
-        and right.arguments[0].name is None
-        and right.arguments[0].value == left
+        and _known_call_values(right) == (left,)
     )
 
 

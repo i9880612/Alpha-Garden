@@ -76,6 +76,16 @@ def test_negative_overall_sharpe_flips_yearly_direction():
     assert stability.submission_stable
 
 
+def test_positive_recent_average_does_not_mask_one_non_positive_year():
+    for pair in ((2.0, -0.4), (0.0, 2.0)):
+        stability = assess_yearly_stability(
+            tuple(_stat(2019 + i, value) for i, value in enumerate((1.5, 1.5, 1.5, *pair))),
+            overall_sharpe=1.5,
+        )
+        assert stability.recent_sharpe_ratio > 0.30
+        assert not stability.companion_stable and not stability.submission_stable
+
+
 def test_rejects_recent_reversal_majority_non_positive_and_decay_thresholds():
     # Recent two years average <= 0.
     recent_dead = assess_yearly_stability(

@@ -39,7 +39,7 @@ def synchronize_qualified_alpha_archive(
         return ()
     unsettled_parents = {
         mutation.parent_task_id for mutation in list_backtest_mutations(connection)
-        if tasks[mutation.child_task_id].submission_started_at is not None
+        if tasks[mutation.child_task_id].was_attempted
         and tasks[mutation.child_task_id].status not in BACKTEST_TERMINAL_STATUSES
     }
     created = []

@@ -7,6 +7,8 @@ from pathlib import Path
 
 from evaluation.yearly import assess_yearly_stability
 from execution.progress import phase
+from persistence.platform_retries import BACKTEST_ATTEMPTED_SQL
+from learning.pnl import pnl_increments
 from generation.catalog import GenerationCatalog
 from generation.field_profiles import (
     CatalogFieldInfo,
@@ -126,7 +128,7 @@ def load_combo_pool(
         return ComboPool(())
     yearly_by_task = list_backtest_yearly_stats(connection, task_ids=frozenset(row[0] for row in rows))
     series = {
-        record.platform_alpha_id: _daily_changes(record.points)
+        record.platform_alpha_id: pnl_increments(record.points)
         for record in list_pnl_series(
             connection,
             platform_alpha_ids=frozenset(row[6] for row in rows),
@@ -161,9 +163,9 @@ def load_combo_pool(
 
     tried = []
     for (formula,) in connection.execute(
-        """SELECT t.formula FROM formula_ideas i JOIN backtest_tasks t USING (task_id)
+        f"""SELECT t.formula FROM formula_ideas i JOIN backtest_tasks t USING (task_id)
            WHERE t.account_scope = ? AND i.template_id = ?
-             AND t.submission_started_at IS NOT NULL""",
+             AND {BACKTEST_ATTEMPTED_SQL}""",
         (account_scope, COMBO_TEMPLATE_ID),
     ):
         try:
@@ -176,8 +178,3 @@ def load_combo_pool(
         if first is not None and second is not None:
             tried.append((first, second))
     return ComboPool(tuple(parents), tuple(tried))
-
-
-def _daily_changes(points: tuple[tuple[str, float], ...]) -> dict[str, float]:
-    """Platform PnL points are cumulative; correlation needs day-to-day changes."""
-    return {points[i][0]: points[i][1] - points[i - 1][1] for i in range(1, len(points))}

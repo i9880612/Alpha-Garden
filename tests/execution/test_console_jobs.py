@@ -24,6 +24,29 @@ class ConsoleJobsTests(unittest.TestCase):
         self.assertFalse(self.jobs.snapshot()["busy"])
         return self.jobs.snapshot()["items"][0]
 
+    def test_accepted_job_cannot_switch_account_or_service_before_execution(self):
+        path = self.reader.paths.environment
+        initial = path.read_text(encoding="utf-8")
+        for grade, old, new in (("SPECTACULAR", "group-account", "other"),
+                                ("RANKED", "example.invalid", "other.invalid")):
+            path.write_text(initial, encoding="utf-8")
+            request = {"kind": "submit", "grade": grade, "count": 1, "minimum_grade": "GOOD"}
+            execute = self.jobs._execute
+
+            def switch(*args):
+                path.write_text(initial.replace(old, new), encoding="utf-8")
+                return execute(*args)
+
+            with patch.object(self.jobs, "_execute", side_effect=switch), patch(
+                "execution.submission_runner._default_client_factory"
+            ) as factory:
+                self.jobs.start(request, "accepted-" + grade)
+                job = self.finished()
+                self.assertEqual(job["error"], "worldquant_connection_changed")
+                self.assertEqual(job["account_scope"], "group-account")
+                self.assertNotIn("synthetic-console-secret", str(job))
+                factory.assert_not_called()
+
     def test_duplicate_requests_start_once_busy_then_pause_releases_slot(self):
         entered = threading.Event()
         def running(*args, **kwargs):
