@@ -41,15 +41,23 @@ from generation.catalog import (
     OperatorParameter,
     WindowDefinition,
 )
+from generation.field_profiles import FieldProfile, FieldProfileSet
 from generation.parser import parse_formula
 from generation.polishing import SINGLE_WINDOW_MUTATION
-from generation.internal_edits import INTERNAL_EDIT_FAMILIES
+from generation.internal_edits import (
+    INTERNAL_EDIT_FAMILIES,
+    INTERNAL_FIELD_REPLACEMENT,
+    INTERNAL_LAYER_REMOVAL,
+    INTERNAL_OPERATOR_REPLACEMENT,
+)
 from generation.self_correlation import (
-    SELF_CORRELATION_REPAIR, SELF_CORRELATION_INTERNAL_FAMILIES,
+    SELF_CORRELATION_INTERNAL_FAMILIES,
     SELF_CORRELATION_LIGHT_FAMILIES,
 )
 from learning.self_correlation import SelfCorrelationReference
 from generation.transformations import (
+    COMPLEMENTARY_SIGNAL_REFRAME,
+    GROUP_RELATIVE_REFRAME,
     STRUCTURAL_TRANSFORMATION_FAMILIES,
     TEMPORAL_CHANGE_REFRAME,
     TEMPORAL_PERSISTENCE_REFRAME,
@@ -297,6 +305,7 @@ class ImprovementCandidatePoolTests(unittest.TestCase):
             iter_transformation_leaves(
                 parse_formula("rank(close)").expression,
                 self.catalog,
+                families=(TEMPORAL_PERSISTENCE_REFRAME,),
             )
         )
 
@@ -611,36 +620,211 @@ class ImprovementCandidatePoolTests(unittest.TestCase):
             "ts_delta(close/open,22)",
         )
 
-    def test_qualified_evolution_pool_contains_window_and_structural_changes(
-        self,
-    ) -> None:
+    def test_qualified_pool_only_generates_actions_usable_at_this_grade(self) -> None:
         parent = self._parent_snapshot(
             "parent-qualified",
             "rank(ts_delta(close,5))",
         )
 
-        pool = self._pools(
-            eligible_parent_task_ids=(parent.task.task_id,),
-            completed_by_task_id={parent.task.task_id: parent},
-            stage=QUALIFIED_EVOLUTION_STAGE,
-        )[0]
+        for grade in ("AVERAGE", "GOOD", "EXCELLENT", "SPECTACULAR"):
+            snapshot = replace(parent, result=replace(parent.result, grade=grade))
+            pool = self._pools(
+                eligible_parent_task_ids=(parent.task.task_id,),
+                completed_by_task_id={parent.task.task_id: snapshot},
+                stage=QUALIFIED_EVOLUTION_STAGE,
+            )[0]
+            families = {candidate.family for candidate in pool.candidates}
+            self.assertEqual(families, {SINGLE_WINDOW_MUTATION, INTERNAL_LAYER_REMOVAL}
+                             if grade in ("EXCELLENT", "SPECTACULAR") else set())
 
-        families = {candidate.family for candidate in pool.candidates}
-        self.assertIn(SINGLE_WINDOW_MUTATION, families)
-        self.assertTrue(families.intersection(STRUCTURAL_TRANSFORMATION_FAMILIES))
+    def test_unallocatable_edits_do_not_reserve_another_parents_layer_removal(self):
+        parents = {}
+        for name, grade, window in (("a", "GOOD", 5), ("b", "EXCELLENT", 22)):
+            parent = self._parent_snapshot(name, f"rank(ts_mean(close,{window}))")
+            parents[name] = replace(parent, result=replace(parent.result, grade=grade))
+        first, second = self._pools(eligible_parent_task_ids=("a", "b"),
+            completed_by_task_id=parents, stage=QUALIFIED_EVOLUTION_STAGE)
+        self.assertFalse(first.candidates)
+        self.assertIn("rank(close)", [item.candidate.formula for item in second.candidates])
 
-    def test_a_barely_trading_parent_is_not_smoothed(self) -> None:
-        from dataclasses import replace
-        def families(turnover):
-            parent = self._parent_snapshot("parent-slow", "rank(ts_delta(close,5))")
-            parent = replace(parent, result=replace(parent.result, turnover=turnover))
+    def test_turnover_separates_change_and_grouping_from_smoothing(self) -> None:
+        expr = OperatorParameter("x", "expr")
+        window = OperatorParameter("d", "window")
+        group = OperatorParameter("group", "group")
+        self.catalog = replace(self.catalog,
+            fields=(*self.catalog.fields, replace(self._field("industry"), field_type="GROUP")),
+            operators=(*self.catalog.operators,
+                self._operator("ts_av_diff", ("time_series_change",), expr, window),
+                self._operator("ts_decay_linear", ("time_series_smoothing",), expr, window),
+                self._operator("group_rank", (), expr, group),
+                self._operator("group_zscore", (), expr, group)))
+
+        def formulas(turnover, stage=STRUCTURAL_EVOLUTION_STAGE, excluded=frozenset()):
+            parent = replace(self.parent, result=replace(self.parent.result, turnover=turnover))
             pool = self._pools(eligible_parent_task_ids=(parent.task.task_id,),
-                               completed_by_task_id={parent.task.task_id: parent})[0]
-            return {candidate.family for candidate in pool.candidates}
-        self.assertIn(TEMPORAL_PERSISTENCE_REFRAME, families(0.10))
-        slow = families(0.02)
-        self.assertNotIn(TEMPORAL_PERSISTENCE_REFRAME, slow)
-        self.assertIn(TEMPORAL_CHANGE_REFRAME, slow)
+                completed_by_task_id={parent.task.task_id: parent}, stage=stage,
+                self_correlation_references=(SelfCorrelationReference(parent.task.task_id, "rank(open)",
+                    correlation=0.9),) if stage == QUALIFIED_EVOLUTION_STAGE else (),
+                excluded_formula_fingerprints=excluded)[0]
+            return {family: [x.candidate.formula for x in pool.candidates if x.family == family]
+                    for family in STRUCTURAL_TRANSFORMATION_FAMILIES}
+
+        slow = formulas(0.0499)
+        self.assertFalse(slow[TEMPORAL_PERSISTENCE_REFRAME])
+        self.assertTrue(slow[TEMPORAL_CHANGE_REFRAME])
+        self.assertTrue(all("ts_av_diff(" in f for f in slow[TEMPORAL_CHANGE_REFRAME]))
+        grouped = slow[GROUP_RELATIVE_REFRAME]
+        self.assertTrue(grouped[0].startswith("group_rank("))
+        used = frozenset(parse_formula(f).fingerprint for f in grouped if f.startswith("group_rank("))
+        fallback = formulas(0.02, excluded=used)[GROUP_RELATIVE_REFRAME]
+        self.assertTrue(fallback[0].startswith("group_zscore("))
+
+        at_boundary = formulas(0.05)
+        self.assertFalse(at_boundary[TEMPORAL_CHANGE_REFRAME])
+        self.assertFalse(at_boundary[GROUP_RELATIVE_REFRAME])
+        self.assertIn("ts_decay_linear(", at_boundary[TEMPORAL_PERSISTENCE_REFRAME][0])
+        fast = formulas(0.4)[TEMPORAL_PERSISTENCE_REFRAME]
+        self.assertIn("ts_decay_linear(rank(close),5)", fast[0])
+        self.assertLess(next(i for i, f in enumerate(fast) if "ts_mean(rank(close),5)" in f),
+                        next(i for i, f in enumerate(fast) if "ts_decay_linear(rank(close),22)" in f))
+
+        qualified = formulas(0.10, QUALIFIED_EVOLUTION_STAGE)
+        self.assertTrue(qualified[GROUP_RELATIVE_REFRAME])
+        self.assertTrue(any("ts_delta(" in f for f in qualified[TEMPORAL_CHANGE_REFRAME]))
+        self.assertFalse(formulas(0.02, QUALIFIED_EVOLUTION_STAGE)[TEMPORAL_PERSISTENCE_REFRAME])
+
+    def test_no_delta_fallback_when_change_operator_is_unavailable(self) -> None:
+        self.parent = replace(self.parent, result=replace(self.parent.result, turnover=0.02))
+        self.assertFalse(any(x.family == TEMPORAL_CHANGE_REFRAME for x in self._pool().candidates))
+
+    def test_complement_uses_added_field_cadence_and_prefers_long_ranks(self):
+        x, d = OperatorParameter("x", "expr"), OperatorParameter("d", "window")
+        self.catalog = replace(self.catalog, operators=(
+            self._operator("rank", ("cross_sectional_normalization",), x),
+            *(self._operator(name, ("time_series_normalization",), x, d)
+              for name in ("ts_rank", "ts_scale", "ts_zscore", "ts_quantile")),
+        ), windows=tuple(WindowDefinition(n, str(n)) for n in (5, 22, 66, 120, 250)))
+        quarterly = FieldProfile("open", "sample-dataset", "MATRIX", "rule",
+                                 kind="fundamental", cadence="quarterly", scale="amount")
+
+        def complements(profile=None, stage=STRUCTURAL_EVOLUTION_STAGE, reserved=()):
+            pool = self._pools(eligible_parent_task_ids=(self.parent.task.task_id,),
+                completed_by_task_id={self.parent.task.task_id: self.parent}, stage=stage,
+                field_profiles=FieldProfileSet.from_profiles((profile,)) if profile else None,
+                reserved_tasks=reserved)[0]
+            return [x for x in pool.candidates if x.family == COMPLEMENTARY_SIGNAL_REFRAME]
+
+        def signals(items):
+            return [item.candidate.expression.arguments[0].value.right for item in items]
+
+        items = complements(quarterly)
+        preferred = [parse_formula(f"ts_rank(open,{n})").expression for n in (120, 250)]
+        self.assertCountEqual(signals(items[:2]), preferred)
+        self.assertFalse(any(s.operator == "ts_zscore" for s in signals(items)))
+        self.assertCountEqual([s for s in signals(items) if s.operator == "ts_scale"],
+                              [parse_formula(f"ts_scale(open,{n})").expression for n in (120, 250)])
+        used = tuple(self._reserved_task(item, status="completed") for item in items[:2])
+        fallback = signals(complements(quarterly, reserved=used))
+        self.assertIn(parse_formula("ts_rank(open,22)").expression, fallback)
+        self.assertTrue(set(preferred).isdisjoint(fallback))
+        unrestricted = signals(complements())
+        self.assertIn(parse_formula("ts_scale(open,66)").expression, unrestricted)
+        self.assertIn(parse_formula("ts_zscore(open,250)").expression, unrestricted)
+        for profile in (replace(quarterly, cadence="daily"), replace(quarterly, field_id="close")):
+            self.assertEqual(signals(complements(profile)), unrestricted)
+        self.assertFalse(complements(quarterly, QUALIFIED_EVOLUTION_STAGE))
+
+    def test_unqualified_edits_skip_only_the_specified_swaps_and_delta_removal(self):
+        x, y = OperatorParameter("x", "expr"), OperatorParameter("y", "expr")
+        d = OperatorParameter("d", "window")
+        self.catalog = replace(self.catalog, operators=(*self.catalog.operators,
+            self._operator("normalize", ("cross_sectional_normalization",), x),
+            self._operator("ts_av_diff", ("time_series_change",), x, d),
+            *(self._operator(name, ("time_series_pairwise",), x, y, d)
+              for name in ("ts_corr", "ts_covariance"))))
+
+        def edits(formula, stage):
+            parent = self._parent_snapshot("parent", formula)
+            pool = self._pools(eligible_parent_task_ids=("parent",), completed_by_task_id={"parent": parent},
+                               stage=stage, field_relatives=lambda field: (),
+                               self_correlation_references=(SelfCorrelationReference("parent", "rank(high)",
+                                   correlation=0.9),) if stage == QUALIFIED_EVOLUTION_STAGE else ())[0]
+            return {item.candidate.formula for item in pool.candidates if item.family in INTERNAL_EDIT_FAMILIES}
+
+        for original, blocked in (
+            ("ts_mean(zscore(close),5)", "ts_mean(normalize(close),5)"),
+            ("ts_mean(normalize(close),5)", "ts_mean(zscore(close),5)"),
+            ("rank(ts_corr(close,open,5))", "rank(ts_covariance(close,open,5))"),
+            ("rank(ts_delta(close,5))", "rank(close)"),
+        ):
+            with self.subTest(original=original):
+                self.assertIn(blocked, edits(original, QUALIFIED_EVOLUTION_STAGE))
+                for stage in (STRUCTURAL_EVOLUTION_STAGE, LOCAL_POLISHING_STAGE):
+                    self.assertNotIn(blocked, edits(original, stage))
+        for stage in (STRUCTURAL_EVOLUTION_STAGE, LOCAL_POLISHING_STAGE):
+            self.assertIn("rank(ts_corr(close,open,5))", edits("rank(ts_covariance(close,open,5))", stage))
+            self.assertIn("rank(ts_av_diff(close,5))", edits("rank(ts_delta(close,5))", stage))
+
+    def test_prioritize_outer_rank_and_mean_or_quantile_layers_without_losing_other_edits(self):
+        x, d = OperatorParameter("x", "expr"), OperatorParameter("d", "window")
+        self.catalog = replace(self.catalog, operators=(*self.catalog.operators,
+            self._operator("quantile", ("cross_sectional_normalization",), x),
+            self._operator("ts_av_diff", ("time_series_change",), x, d)))
+
+        def candidates(formula, family):
+            parent = self._parent_snapshot("parent", formula)
+            pool = self._pools(eligible_parent_task_ids=("parent",), completed_by_task_id={"parent": parent},
+                               field_relatives=lambda field: ())[0]
+            return [item.candidate.formula for item in pool.candidates if item.family == family]
+
+        for formula, first in (
+            ("rank(ts_mean(rank(close),22))", "zscore(ts_mean(rank(close),22))"),
+            ("rank(close)+ts_mean(rank(open),22)", "zscore(close)+ts_mean(rank(open),22)"),
+        ):
+            swaps = candidates(formula, INTERNAL_OPERATOR_REPLACEMENT)
+            self.assertEqual(swaps[0], first)
+            self.assertGreater(len(swaps), 1)
+        removals = candidates("quantile(ts_av_diff(ts_mean(close,5),22))", INTERNAL_LAYER_REMOVAL)
+        self.assertCountEqual(removals[:2], ["ts_av_diff(ts_mean(close,5),22)", "quantile(ts_av_diff(close,22))"])
+        self.assertIn("quantile(ts_mean(close,5))", removals[2:])
+
+    def test_field_swaps_cover_distinct_inputs_before_repeating_and_skip_used_requests(self):
+        alternatives = ("alt_a", "alt_b", "alt_c")
+        self.catalog = replace(self.catalog, fields=(*self.catalog.fields, self._field("high"),
+            *(self._field(name) for name in alternatives)))
+
+        def swaps(formula, stage=STRUCTURAL_EVOLUTION_STAGE, reserved=()):
+            parent = self._parent_snapshot("parent-fields", formula)
+            pool = self._pools(eligible_parent_task_ids=(parent.task.task_id,),
+                completed_by_task_id={parent.task.task_id: parent}, stage=stage,
+                reserved_tasks=reserved, field_relatives=lambda name: alternatives)[0]
+            return [item for item in pool.candidates if item.family == INTERNAL_FIELD_REPLACEMENT]
+
+        for stage in (STRUCTURAL_EVOLUTION_STAGE, LOCAL_POLISHING_STAGE):
+            with self.subTest(stage=stage):
+                items = swaps("rank(close)-rank(open)+rank(high)", stage)
+                fields = [item.candidate.change.before for item in items]
+                self.assertEqual(set(fields[:3]), {"close", "open", "high"})
+                self.assertEqual(sorted(fields), ["close", "close", "high", "high", "open", "open"])
+        first = swaps("rank(close)")
+        self.assertEqual(len(first), 2)
+        reserved = self._reserved_task(first[0], status="completed")
+        remaining = swaps("rank(close)", reserved=(reserved,))
+        self.assertEqual(len(remaining), 2)
+        self.assertNotIn(first[0], remaining)
+        self.assertFalse(swaps("rank(close)", QUALIFIED_EVOLUTION_STAGE))
+
+    def test_unused_field_replacement_remains_available_to_another_parent(self):
+        alternatives = ("alt_a", "alt_b", "alt_c")
+        self.catalog = replace(self.catalog, fields=(*self.catalog.fields,
+            *(self._field(name) for name in alternatives)))
+        parents = {name: self._parent_snapshot(name, f"rank({name})") for name in ("close", "open")}
+        pools = self._pools(eligible_parent_task_ids=tuple(parents), completed_by_task_id=parents,
+                            field_relatives=lambda name: alternatives)
+        fields = [[item.candidate.change.after for item in pool.candidates
+                   if item.family == INTERNAL_FIELD_REPLACEMENT] for pool in pools]
+        self.assertEqual([len(group) for group in fields], [2, 1])
+        self.assertCountEqual(fields[0] + fields[1], alternatives)
 
     def test_decay_ladder_waits_for_turnover_above_thirty_percent(self) -> None:
         from dataclasses import replace
@@ -673,11 +857,10 @@ class ImprovementCandidatePoolTests(unittest.TestCase):
                 completed_by_task_id={parent.task.task_id: parent}, stage=QUALIFIED_EVOLUTION_STAGE,
                 self_correlation_references=(SelfCorrelationReference(parent.task.task_id,
                     "ts_mean(close,22)", correlation=correlation),))[0]
-        for correlation in (None,):
-            result = pool(correlation)
-            self.assertFalse(any(x.family.startswith("self_correlation_") for x in result.candidates))
-            ordinary = next(x for x in result.candidates if x.candidate.formula == "rank(ts_mean(open,5))")
-            self.assertEqual(ordinary.family, "internal_field_replacement")
+        result = pool(None)
+        self.assertFalse(any(x.family.startswith("self_correlation_") for x in result.candidates))
+        self.assertFalse(any(x.family == INTERNAL_FIELD_REPLACEMENT for x in result.candidates))
+        self.assertTrue(any(x.family == SINGLE_WINDOW_MUTATION for x in result.candidates))
         for correlation in (0.8, 0.85, 0.99):
             result = pool(correlation)
             same = [x for x in result.candidates if x.candidate.formula == "rank(ts_mean(open,5))"]
@@ -787,6 +970,8 @@ class ImprovementCandidatePoolTests(unittest.TestCase):
         excluded_formula_fingerprints: frozenset[str] = frozenset(),
         stage: str = STRUCTURAL_EVOLUTION_STAGE,
         self_correlation_references: tuple[SelfCorrelationReference, ...] = (),
+        field_relatives=None,
+        field_profiles: FieldProfileSet | None = None,
     ) -> tuple[ImprovementCandidatePool, ...]:
         return build_improvement_candidate_pools(
             self.catalog,
@@ -804,6 +989,8 @@ class ImprovementCandidatePoolTests(unittest.TestCase):
             ),
             completed_by_task_id=completed_by_task_id,
             field_candidates=("close", "open"),
+            field_relatives=field_relatives,
+            field_profiles=field_profiles,
             group_candidates=(),
             reserved_tasks=reserved_tasks,
             excluded_formula_fingerprints=excluded_formula_fingerprints,
@@ -1089,14 +1276,18 @@ class IdeaExplorationShareTests(unittest.TestCase):
             self.assertTrue(all(item.idea is None for item in plan.candidates))
 
     def test_combos_take_their_share_first_and_are_recorded_as_combos(self):
-        from generation.ideas import build_combo_variant
+        import math
+        from generation.ideas import ComboParent, ComboPool, plan_combo_variants
+
         by_template = self.pool.by_template()
         other_family = replace(by_template["low_vol"][0], family="valuation")
-        combos = tuple(
-            build_combo_variant(by_template["reversal"][i], other_family, self.catalog)
-            for i in range(len(by_template["reversal"])))
-        combos = tuple(c for c in combos if c is not None)
-        self.assertTrue(combos)
+        parents = tuple(
+            ComboParent(variant, 1.5, {str(i): math.sin(i * (0.11 + 0.37 * k)) for i in range(300)})
+            for k, variant in enumerate((other_family, *by_template["reversal"])))
+        # Every pair uses the valuation group. Skipping its first result must
+        # free one of the group's three uses for a different partner.
+        combos = plan_combo_variants(parents, self.catalog)
+        self.assertEqual(len(combos), 3)
         allocation = BacktestSourceAllocation(
             requested_count=10, minimum_exploration_count=10, exploration_count=10,
             structural_evolution_count=0, local_polishing_count=0, signal_improvements=(),
@@ -1108,12 +1299,12 @@ class IdeaExplorationShareTests(unittest.TestCase):
             source_allocation=allocation, improvement_pools=(),
             exploration_field_candidates=("close", "open"), group_candidates=(),
             existing_formulas=(combos[0].formula,), seed_start=1,
-            idea_pool=self.pool, idea_percent=100, combo_variants=combos,
+            idea_pool=self.pool, idea_percent=100, combo_pool=ComboPool(parents),
         )
         drawn = [item.idea for item in plan.candidates if item.idea is not None]
         self.assertEqual(len(drawn), 10)
         combo_drawn = [idea for idea in drawn if idea.family == "combo"]
-        self.assertEqual(len(combo_drawn), min(3, len(combos) - 1))  # 30% of 10, tested one skipped
+        self.assertEqual(len(combo_drawn), 3)
         self.assertNotIn(combos[0].fingerprint, {idea.fingerprint for idea in combo_drawn})
         self.assertEqual(drawn[:len(combo_drawn)], combo_drawn)
 

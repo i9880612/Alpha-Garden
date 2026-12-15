@@ -152,7 +152,7 @@ class RunProgress:
                         ):
                             self.waiting.pop(link.task_id, None)
                 if settled is not None:
-                    phase(advance.cycle_number, 5, "结算与学习反馈完成")
+                    phase(advance.cycle_number, 5, "本轮结算完成")
             except (OSError, sqlite3.Error):
                 pass
 

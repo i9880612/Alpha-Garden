@@ -16,7 +16,6 @@ from execution.cycle_backtests import failed_automated_run_has_local_work
 from execution.catalog import load_generation_catalog
 from execution.process_lock import exclusive_run_process
 from execution.run_recovery import settle_stopped_run_results
-from execution.submission_checks import next_deferred_submission_check
 from execution.runs import (
     AutomatedRunLimits,
     AutomatedRunPaused,
@@ -33,7 +32,6 @@ from persistence.runs import (
     AutomatedRunRecord,
     automated_run_has_submission_unknown,
     get_automated_run,
-    list_active_automated_runs,
 )
 from selection.settings import BacktestSettingsPolicy, load_backtest_settings_policy
 from worldquant.client import WorldQuantClient
@@ -76,29 +74,14 @@ def launch_automated_run(
                 account_scope=connection_settings.account_scope,
             )
             require_submitted_baseline(connection, account_scope=connection_settings.account_scope)
-            if limits.self_correlation_parent_task_id is not None:
-                if "self_correlation_plan_json" not in {
-                    row[1] for row in connection.execute("PRAGMA table_info(automated_runs)")
-                }:
-                    raise ValueError("sc_research_plan_storage_update_required")
-                if any(r.account_scope == connection_settings.account_scope for r in list_active_automated_runs(connection)):
-                    raise ValueError("sc_research_existing_run_active_resume_required")
-                from execution.sc_research import build_self_correlation_research_plan
-                plan = build_self_correlation_research_plan(
-                    connection, policy, parent_task_id=limits.self_correlation_parent_task_id,
-                    observed_at=_aware_time(current_time()), account_scope=connection_settings.account_scope,
-                )
-                if limits.self_correlation_plan_key is not None and plan.fingerprint != limits.self_correlation_plan_key:
-                    raise ValueError("sc_research_reviewed_plan_changed")
-        if limits.self_correlation_parent_task_id is None:
-            retire_previous_automated_runs(
-                database_path, account_scope=connection_settings.account_scope,
-                observed_at=created_at,
-            )
-            settle_stopped_run_results(
-                database_path, account_scope=connection_settings.account_scope,
-                observed_at=created_at,
-            )
+        retire_previous_automated_runs(
+            database_path, account_scope=connection_settings.account_scope,
+            observed_at=created_at,
+        )
+        settle_stopped_run_results(
+            database_path, account_scope=connection_settings.account_scope,
+            observed_at=created_at,
+        )
         run = prepare_automated_run(
             database_path,
             policy_path,
@@ -200,11 +183,9 @@ def _require_run_account_scope(
 
 def run_resume_rejection(connection, run: AutomatedRunRecord) -> str | None:
     """Read the existing recovery boundary without changing the run or its tasks."""
+    if run.has_archived_sc_plan:
+        return "automated_run_archived_plan"
     if run.status == "completed":
-        if (run.self_correlation_plan_json is not None
-                and next_deferred_submission_check(connection, account_scope=run.account_scope,
-                    run_id=run.run_id, observed_at=_utc_now().isoformat()) is not None):
-            return None
         return "automated_run_already_completed"
     if (run.status == "failed"
             and run.stop_reason not in {"submission_reconciliation_required", "request_failure_limit_reached"}

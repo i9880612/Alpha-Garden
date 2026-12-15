@@ -41,7 +41,6 @@ from generation.polishing import SINGLE_WINDOW_MUTATION
 from generation.internal_edits import INTERNAL_EDIT_FAMILIES
 from generation.self_correlation import SELF_CORRELATION_REPAIR, SELF_CORRELATION_REPAIR_FAMILIES
 from generation.transformations import COMPLEMENTARY_SIGNAL_REFRAME
-from learning.action_effects import build_action_strategies
 from persistence.backtests import (
     BacktestMutationRecord,
     create_backtest_mutation,
@@ -154,7 +153,7 @@ class AutomatedCyclePlanningTests(unittest.TestCase):
         self.assertEqual([item.task.task_id for item in recovered.backtests],
                          [item.task.task_id for item in plan.backtests])
 
-    def test_action_learning_uses_independent_checks_with_account_and_time_boundaries(self):
+    def test_formal_checks_respect_account_and_time_boundaries(self):
         from datetime import datetime
         from execution.self_correlation import load_action_check_evidence
         from persistence.submission_checks import SubmissionCheckRecord, save_submission_check
@@ -185,7 +184,7 @@ class AutomatedCyclePlanningTests(unittest.TestCase):
                 None, "request_error", attempt_count=2))
             self.assertEqual([(e.status, e.formal_check_state) for e in evidence(9)], [("PENDING", "pending")])
 
-    def test_equal_time_conflicting_checks_do_not_produce_a_learning_success(self):
+    def test_equal_time_conflicting_checks_stay_pending(self):
         from datetime import datetime
         from execution.self_correlation import load_action_check_evidence
         from persistence.submission_checks import SubmissionCheckRecord, save_submission_check
@@ -859,17 +858,11 @@ class AutomatedCyclePlanningTests(unittest.TestCase):
             checks={"SELF_CORRELATION": "FAIL"},
         )
 
-        with patch(
-            "execution.cycles.build_action_strategies",
-            wraps=build_action_strategies,
-        ) as strategy_builder:
-            recovered = plan_automated_cycle(
-                self.database_path,
-                run_id=run_id,
-                created_at="2026-08-30T00:20:00+08:00",
-            )
-
-        strategy_builder.assert_not_called()
+        recovered = plan_automated_cycle(
+            self.database_path,
+            run_id=run_id,
+            created_at="2026-08-30T00:20:00+08:00",
+        )
         self.assertTrue(recovered.recovered)
         self.assertEqual(
             tuple(item.task.task_id for item in recovered.backtests),

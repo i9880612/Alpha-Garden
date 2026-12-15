@@ -196,11 +196,11 @@ def test_pnl_captured_only_for_needed_unqualified_roles(tmp_path):
             failed_checks={"LOW_FITNESS", "CONCENTRATED_WEIGHT"}, idea_template="reversal", expect_pnl=False,
         )
         run_case(
-            "alpha-cured-child", "rank(vwap)", sharpe=1.3, fitness=0.9, returns=0.12,
-            failed_checks={"LOW_FITNESS"}, parent_task_id=parent_id, expect_pnl=True,
+            "alpha-improved-child", "rank(vwap)", sharpe=1.3, fitness=0.9, returns=0.12,
+            failed_checks={"LOW_FITNESS"}, parent_task_id=parent_id, expect_pnl=False,
         )
         run_case(
-            "alpha-uncured-child", "rank(volume)", sharpe=0.7, fitness=0.4, returns=0.02,
+            "alpha-weaker-child", "rank(volume)", sharpe=0.7, fitness=0.4, returns=0.02,
             failed_checks={"LOW_FITNESS"}, parent_task_id=parent_id, expect_pnl=False,
         )
     finally:

@@ -16,10 +16,13 @@ from generation.candidate import (
     mutation_candidate,
 )
 from generation.catalog import GenerationCatalog
+from generation.field_profiles import FieldProfileSet
 from generation.ideas import (
     STRATEGY_LABEL_PREFIX,
+    ComboPool,
     IdeaVariant,
     IdeaVariantPool,
+    plan_combo_variants,
     plan_idea_batch,
 )
 from generation.parser import FormulaSyntaxError, parse_formula
@@ -29,6 +32,9 @@ from generation.polishing import POLISHING_FAMILIES, iter_window_mutation_leaves
 from generation.internal_edits import (
     iter_internal_edit_candidates,
     INTERNAL_EDIT_FAMILIES,
+    INTERNAL_FIELD_REPLACEMENT,
+    INTERNAL_LAYER_REMOVAL,
+    INTERNAL_OPERATOR_REPLACEMENT,
 )
 from generation.self_correlation import (
     SELF_CORRELATION_REPAIR_FAMILIES,
@@ -40,7 +46,12 @@ from generation.self_correlation import (
 )
 from generation.transformations import (
     COMPLEMENTARY_SIGNAL_REFRAME,
+    GROUP_RELATIVE_REFRAME,
+    STRUCTURAL_TRANSFORMATION_FAMILIES,
+    TEMPORAL_CHANGE_REFRAME,
     TEMPORAL_PERSISTENCE_REFRAME,
+    ComplementarySignalReframeSpec,
+    GroupRelativeReframeSpec,
     TemporalReframeSpec,
     iter_transformation_leaves,
     same_signal_when_neutralized,
@@ -49,6 +60,7 @@ from learning.quality_proximity import (
     LOCAL_POLISHING_STAGE,
     ParentImprovementStageSet,
     QUALIFIED_EVOLUTION_STAGE,
+    STRUCTURAL_EVOLUTION_STAGE,
 )
 from learning.diagnosis import (
     HIGH_TURNOVER,
@@ -70,7 +82,9 @@ from persistence.run_diagnostics import (
     CandidatePlanningDiagnostic,
     CandidatePlanningExclusionCount,
 )
-from selection.allocations import BacktestSourceAllocation, allowed_self_correlation_families
+from selection.allocations import (
+    BacktestSourceAllocation, allowed_quality_families, allowed_self_correlation_families,
+)
 from learning.quality import QUALITY_IMPROVEMENT
 from selection.candidates import select_candidates, explore_internal_fields
 from selection.formulas import (
@@ -157,7 +171,7 @@ class ImprovementPoolCandidate:
     candidate: FormulaCandidate
     leaf_id: str
     family: str
-    # 0 = suits the parent's diagnosis better than its family siblings.
+    # Lower values go first within the same family.
     preference: int = 1
 
 
@@ -212,7 +226,7 @@ def build_improvement_candidate_pools(
     internal_field_candidates: tuple[str, ...] | None = None,
     rotation_key: str = "",
     field_relatives: Callable[[str], tuple[str, ...]] | None = None,
-    prescriptions: Mapping[str, tuple[str, ...]] | None = None,
+    field_profiles: FieldProfileSet | None = None,
     enhancement_leaves: Mapping[str, tuple[ComboEnhancementLeaf, ...]] | None = None,
 ) -> tuple[ImprovementCandidatePool, ...]:
     _validate_pool_request(
@@ -267,32 +281,41 @@ def build_improvement_candidate_pools(
             turnover=parent.result.turnover,
             failed_checks=frozenset(check.name for check in parent.result.checks
                                     if check.status.strip().upper() == "FAIL"),
-            prescriptions=prescriptions,
         )
 
-        available: list[ImprovementPoolCandidate] = []
+        available: dict[tuple[str, str, str], ImprovementPoolCandidate] = {}
         blocked_by_family: Counter[str] = Counter()
         consumed_by_family: Counter[str] = Counter()
         attempted_by_family: Counter[str] = Counter()
-        if stage == LOCAL_POLISHING_STAGE:
-            leaves = iter_window_mutation_leaves(parsed.expression, catalog)
-        elif stage == QUALIFIED_EVOLUTION_STAGE:
-            leaves = chain(
-                iter_window_mutation_leaves(parsed.expression, catalog),
-                iter_transformation_leaves(
-                    parsed.expression,
-                    catalog,
-                    field_candidates=field_candidates,
-                    group_candidates=group_candidates,
-                ),
-            )
-        else:
+        sc_reference = references_by_parent.get(parent_task_id)
+        sc_families = allowed_self_correlation_families(
+            sc_reference.correlation if sc_reference is not None else None,
+        )
+        families = STRUCTURAL_TRANSFORMATION_FAMILIES
+        edit_families = INTERNAL_EDIT_FAMILIES
+        windows = stage == LOCAL_POLISHING_STAGE
+        if stage == QUALIFIED_EVOLUTION_STAGE:
+            allowed = (*allowed_quality_families(parent.result.grade), *sc_families)
+            families = tuple(f for f in families if f in allowed)
+            edit_families = tuple(f for f in edit_families if f in allowed)
+            windows = any(f in allowed for f in POLISHING_FAMILIES)
+        elif windows:
+            families = ()
+        leaves = ()
+        if families:
+            if parent.result.turnover < SMOOTHING_MIN_PARENT_TURNOVER:
+                families = tuple(f for f in families if f != TEMPORAL_PERSISTENCE_REFRAME)
+            elif stage == STRUCTURAL_EVOLUTION_STAGE:
+                families = tuple(f for f in families if f not in (TEMPORAL_CHANGE_REFRAME, GROUP_RELATIVE_REFRAME))
             leaves = iter_transformation_leaves(
                 parsed.expression,
                 catalog,
+                families=families,
                 field_candidates=field_candidates,
                 group_candidates=group_candidates,
             )
+        if windows:
+            leaves = chain(iter_window_mutation_leaves(parsed.expression, catalog), leaves)
         if stage == QUALIFIED_EVOLUTION_STAGE and enhancement_leaves:
             # Proven independent companions come first, best expected gain first.
             leaves = chain(enhancement_leaves.get(parent_task_id, ()), leaves)
@@ -301,10 +324,6 @@ def build_improvement_candidate_pools(
             # Only a parent that trades too much climbs the decay ladder: at 17-22%
             # turnover 11 ladder children lost or kept Fitness, none gained (2026-10-22).
             leaves = chain(iter_decay_ladder_leaves(parsed.expression, catalog), leaves)
-        sc_reference = references_by_parent.get(parent_task_id)
-        sc_families = allowed_self_correlation_families(
-            sc_reference.correlation if sc_reference is not None else None,
-        )
         if stage == QUALIFIED_EVOLUTION_STAGE and sc_families:
             assert sc_reference is not None
             try:
@@ -341,24 +360,24 @@ def build_improvement_candidate_pools(
                     ),
                     leaves,
                 )
-        leaves = chain(
-            leaves,
-            iter_internal_edit_candidates(
+        if edit_families:
+            fields = ()
+            if INTERNAL_FIELD_REPLACEMENT in edit_families:
+                fields = explore_internal_fields(
+                    field_candidates if internal_field_candidates is None else internal_field_candidates,
+                    rotation_key=f"{rotation_key}|{parent_task_id}",
+                )
+            leaves = chain(leaves, iter_internal_edit_candidates(
                 parsed.expression,
                 catalog,
                 parent_task_id=parent_task_id,
-                field_candidates=explore_internal_fields(
-                    field_candidates
-                    if internal_field_candidates is None
-                    else internal_field_candidates,
-                    rotation_key=f"{rotation_key}|{parent_task_id}",
-                ),
+                families=edit_families,
+                field_candidates=fields,
                 field_relatives=field_relatives,
-            ),
-        )
+            ))
         for leaf in leaves:
-            if (parent.result.turnover < SMOOTHING_MIN_PARENT_TURNOVER
-                    and getattr(leaf, "family", None) == TEMPORAL_PERSISTENCE_REFRAME):
+            preference = _leaf_preference(leaf, diagnosis, stage, field_profiles)
+            if preference is None:
                 continue
             if (settings.neutralization.upper() != "NONE"
                     and same_signal_when_neutralized(leaf.expression, parsed.expression)):
@@ -447,17 +466,37 @@ def build_improvement_candidate_pools(
                 continue
             if reserved_task is not None:
                 raise ValueError("automated_cycle_reserved_task_status_invalid")
-            if identity in claimed_identities:
+            if identity in claimed_identities or identity in available:
                 continue
-            claimed_identities.add(identity)
-            available.append(
-                ImprovementPoolCandidate(
-                    candidate=candidate,
-                    leaf_id=leaf_id,
-                    family=family,
-                    preference=_leaf_preference(leaf, diagnosis),
-                )
+            available[identity] = ImprovementPoolCandidate(
+                candidate=candidate,
+                leaf_id=leaf_id,
+                family=family,
+                preference=preference,
             )
+        # Rotate valid, unused swaps before counting them. A discarded third
+        # swap must not reserve the same request against a later parent.
+        ordered: list[ImprovementPoolCandidate] = []
+        second_swaps: list[ImprovementPoolCandidate] = []
+        swaps_by_field: Counter[str] = Counter()
+        for identity in sorted(available, key=lambda key: (
+            available[key].preference,
+            sha256(f"{rotation_key}|{parent_task_id}|{available[key].leaf_id}".encode()).digest()
+            if available[key].family in (*INTERNAL_EDIT_FAMILIES, *SELF_CORRELATION_INTERNAL_FAMILIES)
+            else b"",
+        )):
+            item = available[identity]
+            destination = ordered
+            if stage != QUALIFIED_EVOLUTION_STAGE and item.family == INTERNAL_FIELD_REPLACEMENT:
+                change = item.candidate.change
+                assert change is not None
+                swaps_by_field[change.before] += 1
+                if swaps_by_field[change.before] > 2:
+                    continue
+                if swaps_by_field[change.before] == 2:
+                    destination = second_swaps
+            destination.append(item)
+            claimed_identities.add(identity)
         # Trial history comes from saved task/mutation facts, not re-enumeration
         # of today's catalog. A missing field or a new run cannot reset it.
         unsubmitted_by_family: Counter[str] = Counter()
@@ -481,19 +520,7 @@ def build_improvement_candidate_pools(
                 stage=stage,
                 settings=settings,
                 diagnosis=diagnosis,
-                candidates=tuple(
-                    sorted(
-                        available,
-                        key=lambda item: (
-                            item.preference,
-                            sha256(
-                                f"{rotation_key}|{parent_task_id}|{item.leaf_id}".encode()
-                            ).digest()
-                            if item.family in (*INTERNAL_EDIT_FAMILIES, *SELF_CORRELATION_INTERNAL_FAMILIES)
-                            else b""
-                        ),
-                    )
-                ),
+                candidates=tuple(ordered + second_swaps),
                 family_usage=tuple(
                     ImprovementFamilyUsage(
                         family=family,
@@ -531,7 +558,7 @@ def build_cycle_candidates(
     direction_candidates: tuple[CycleCandidate, ...] = (),
     idea_pool: IdeaVariantPool | None = None,
     idea_percent: int = 0,
-    combo_variants: tuple[IdeaVariant, ...] = (),
+    combo_pool: ComboPool | None = None,
 ) -> CycleCandidatePlan:
     if (
         isinstance(idea_percent, bool) or not isinstance(idea_percent, int)
@@ -604,7 +631,7 @@ def build_cycle_candidates(
         ideas = _idea_candidates(
             catalog, policy, idea_pool, target_count=idea_target, seed=seed_start,
             existing_formulas=existing_formulas + tuple(item.candidate.formula for item in initial_candidates),
-            combo_variants=combo_variants,
+            combo_pool=combo_pool,
         )
         missing = idea_target - len(ideas)
         combo_count = sum(1 for item in ideas if item.idea is not None and item.idea.family == "combo")
@@ -731,26 +758,33 @@ def _idea_candidates(
     target_count: int,
     seed: int,
     existing_formulas: tuple[str, ...],
-    combo_variants: tuple[IdeaVariant, ...] = (),
+    combo_pool: ComboPool | None = None,
 ) -> tuple[CycleCandidate, ...]:
     """Draw untested combos first, then template variants; rejected ones are skipped, never retried."""
     excluded = set(supported_formula_identities(existing_formulas).formula_fingerprints)
     chosen: list[CycleCandidate] = []
 
-    def take(variant: IdeaVariant, candidate: FormulaCandidate) -> None:
-        excluded.add(variant.fingerprint)
-        settings = choose_backtest_settings(candidate.expression, catalog, policy)
-        selection = formula_selection_candidate(candidate.expression, catalog, settings)
-        if not selection.rejection_reasons:
-            chosen.append(CycleCandidate(candidate, settings, idea=variant))
+    def take(variant: IdeaVariant, candidate: FormulaCandidate | None = None) -> bool:
+        fingerprint = variant.fingerprint
+        if fingerprint in excluded:
+            return False
+        excluded.add(fingerprint)
+        settings = choose_backtest_settings(variant.expression, catalog, policy)
+        selection = formula_selection_candidate(variant.expression, catalog, settings)
+        if selection.rejection_reasons:
+            return False
+        if candidate is None:
+            candidate = exploration_candidate(
+                variant.expression, strategy_label=STRATEGY_LABEL_PREFIX + variant.template_id)
+        chosen.append(CycleCandidate(candidate, settings, idea=variant))
+        return True
 
     combo_target = target_count * COMBO_SHARE_PERCENT // 100
-    for variant in combo_variants:
-        if len(chosen) >= combo_target:
-            break
-        if variant.fingerprint not in excluded:
-            take(variant, exploration_candidate(
-                variant.expression, strategy_label=STRATEGY_LABEL_PREFIX + variant.template_id))
+    if combo_target and combo_pool is not None:
+        plan_combo_variants(
+            combo_pool.parents, catalog, tried_pairs=combo_pool.tried_pairs,
+            accept=take, limit=combo_target,
+        )
     attempt = 0
     while len(chosen) < target_count:
         batch = plan_idea_batch(
@@ -849,18 +883,55 @@ def _snapshot_settings(snapshot: BacktestSnapshot) -> BacktestSettings:
         raise ValueError("automated_cycle_parent_settings_invalid") from exc
 
 
-# Smoothing a signal that barely trades returns the parent: three such children of
-# 1.5-3% turnover fundamentals correlated 0.993-0.9997 with their parents (2026-10-22).
+# Below this turnover smoothing nearly replicated the parent. At or above it,
+# none of 169 ordinary change/group children improved Fitness (2026-12-14).
 SMOOTHING_MIN_PARENT_TURNOVER = 0.05
 
 
-def _leaf_preference(leaf: object, diagnosis: ParentDiagnosis | None) -> int:
-    """For a high-turnover parent, light smoothing comes before heavy smoothing."""
-    if (diagnosis is not None and diagnosis.problem == HIGH_TURNOVER
-            and getattr(leaf, "family", None) == TEMPORAL_PERSISTENCE_REFRAME
-            and isinstance(getattr(leaf, "spec", None), TemporalReframeSpec)
-            and leaf.spec.window <= SHORT_SMOOTHING_WINDOW):
-        return 0
+def _leaf_preference(
+    leaf: object, diagnosis: ParentDiagnosis | None, stage: str, field_profiles: FieldProfileSet | None,
+) -> int | None:
+    """Exclude ineligible edits before claiming requests. Rank siblings within each family."""
+    if stage != QUALIFIED_EVOLUTION_STAGE and isinstance(leaf, FormulaCandidate):
+        change = leaf.change
+        assert change is not None
+        # before/after describe the edited call. Keep preferred edits at normal
+        # priority so local window candidates still come first.
+        if change.action == INTERNAL_OPERATOR_REPLACEMENT:
+            source = change.before.partition("(")[0]
+            target = change.after.partition("(")[0]
+            if ({source, target} == {"normalize", "zscore"}
+                    or (source, target) == ("ts_corr", "ts_covariance")):
+                return None
+            return 1 if source == "rank" and change.location.count(".") <= 1 else 2
+        elif change.action == INTERNAL_LAYER_REMOVAL:
+            source = change.before.partition("(")[0]
+            if source == "ts_delta":
+                return None
+            return 1 if source in ("ts_mean", "quantile") else 2
+
+    spec = getattr(leaf, "spec", None)
+    if stage == STRUCTURAL_EVOLUTION_STAGE:
+        if isinstance(spec, ComplementarySignalReframeSpec):
+            profile = field_profiles.get(spec.complement_field) if field_profiles is not None else None
+            if profile is not None and profile.cadence == "quarterly":
+                if spec.temporal_normalizer == "ts_zscore" or (
+                    spec.temporal_normalizer == "ts_scale" and spec.window in (5, 22, 66)
+                ):
+                    return None
+            return 1 if spec.temporal_normalizer == "ts_rank" and spec.window in (120, 250) else 2
+        if isinstance(spec, GroupRelativeReframeSpec):
+            return 0 if spec.group_operator == "group_rank" else 1
+        if (isinstance(spec, TemporalReframeSpec) and spec.family == TEMPORAL_CHANGE_REFRAME
+                and spec.temporal_operator != "ts_av_diff"):
+            return None
+    if isinstance(spec, TemporalReframeSpec) and spec.family == TEMPORAL_PERSISTENCE_REFRAME:
+        short = (diagnosis is not None and diagnosis.problem == HIGH_TURNOVER
+                 and spec.window <= SHORT_SMOOTHING_WINDOW)
+        if stage == STRUCTURAL_EVOLUTION_STAGE:
+            # A short mean still precedes a long decay for a fast-trading parent.
+            return (0 if short else 2) + int(spec.temporal_operator != "ts_decay_linear")
+        return 0 if short else 1
     return 1
 
 

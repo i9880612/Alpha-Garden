@@ -58,7 +58,7 @@ from persistence.run_diagnostics import (
     CandidatePlanningDiagnostic,
     CandidatePlanningExclusionCount,
 )
-from persistence.runs import list_active_automated_runs, get_automated_run
+from persistence.runs import get_automated_run, list_active_automated_runs, list_automated_run_backtests
 from persistence.schema import initialize_database_schema
 from persistence.submitted_sync import complete_submitted_sync
 from worldquant.backtests import (
@@ -270,7 +270,7 @@ class AutomatedRunLaunchTests(unittest.TestCase):
         rendered = output.getvalue()
         for expected in ("阶段[1] 公式生成中", "阶段[1] 公式生成完成", "阶段[2] 筛选完成",
                          "[通过]   [未知]        第1轮 01/1 [探索]   alpha-1    S  1.30 F  1.10 T 12.0%",
-                         "阶段[5] 结算与学习反馈完成"):
+                         "阶段[5] 本轮结算完成"):
             self.assertIn(expected, rendered)
         self.assertEqual(rendered.count("alpha-1    S  1.30 F  1.10 T 12.0%"), 1)
 
@@ -650,6 +650,34 @@ class AutomatedRunLaunchTests(unittest.TestCase):
                     "账号不匹配时不应创建平台客户端"
                 ),
             )
+
+    def test_archived_sc_plan_is_readable_but_cannot_resume_as_an_ordinary_run(self):
+        run = prepare_automated_run(
+            self.database_path, self.settings_path, account_scope="group-account",
+            limits=self._limits(), created_at="2026-08-30T00:00:00+08:00",
+        )
+        start_automated_run(self.database_path, run.run_id, started_at="2026-08-30T00:01:00+08:00")
+        with open_database(self.database_path) as connection:
+            connection.execute("UPDATE automated_runs SET self_correlation_plan_json=? WHERE run_id=?",
+                               ('{"archived":true}', run.run_id))
+            saved = get_automated_run(connection, run.run_id)
+        with self.assertRaisesRegex(ValueError, "automated_run_archived_plan"):
+            resume_automated_run(
+                self.database_path, self.environment_path, run.run_id,
+                client_factory=lambda settings: self.fail("archived plan must not reach the platform"),
+            )
+        with self.assertRaisesRegex(ValueError, "automated_run_archived_plan"):
+            prepare_automated_candidate_backtest_batch(
+                self.database_path, run_id=run.run_id,
+                candidates=(AutomatedCandidateBacktest(self._candidate("rank(close)"), self.settings),),
+                created_at="2026-08-30T00:02:00+08:00",
+            )
+        with open_database(self.database_path) as connection:
+            self.assertEqual(get_automated_run(connection, run.run_id), saved)
+            self.assertEqual(connection.execute(
+                "SELECT self_correlation_plan_json FROM automated_runs WHERE run_id=?", (run.run_id,),
+            ).fetchone()[0], '{"archived":true}')
+            self.assertEqual(list_automated_run_backtests(connection, run.run_id), ())
 
     def test_resume_rejects_terminal_runs_before_client_creation(self) -> None:
         completed = prepare_automated_run(

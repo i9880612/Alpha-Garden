@@ -1,9 +1,8 @@
 from dataclasses import replace
-from datetime import datetime
 
 import pytest
 
-from learning.action_effects import ActionRequest, ExplicitSelfCorrelationEvidence, TaskRunEvidence, build_action_strategies
+from learning.action_effects import ExplicitSelfCorrelationEvidence, build_action_observations
 from learning.evidence import LearningEvidenceSet, build_mutation_learning_evidence
 from learning.quality import QUALITY_IMPROVEMENT
 from learning.quality_budget import quality_budgets
@@ -40,38 +39,11 @@ def test_quality_feedback_requires_current_full_checks_and_platform_metrics(chan
     parent, child = quality_record("parent"), quality_record("child", **change)
     evidence = LearningEvidenceSet((parent, child), ())
     mutations = build_mutation_learning_evidence(evidence, (BacktestMutationRecord("child", "parent", "window", "root", "a", "b"),))
-    result = build_action_strategies(evidence, mutations,
-        (ActionRequest("parent", QUALITY_IMPROVEMENT, ("window",)),), seed_root_task_ids=("parent",),
-        task_runs=(TaskRunEvidence("child", "run"),), explicit_self_correlations=(formal("parent"), formal("child", status, other=other)))
-    assert result.observations[0].outcome == expected
-    assert result.observations[0].defect_checks == ()
-    assert result.records[0].mode == "exploration"  # One observation is not a learned preference.
-
-
-def test_quality_preferences_need_diverse_lineages_and_only_recent_outcomes():
-    roots = tuple(f"root-{index}" for index in range(5))
-    records = [quality_record(root) for root in roots]
-    checks = [formal(root) for root in roots]
-    mutations, runs = [], []
-    for action in ("improves", "flat", "request_error"):
-        for root in roots:
-            for index in range(2):
-                child = f"{root}-{action}-{index}"
-                records.append(quality_record(child, sharpe=1.6 if action != "flat" else 1.5))
-                checks.append(formal(child, "PENDING", other=None) if action == "request_error" else formal(child))
-                mutations.append(BacktestMutationRecord(child, root, action, "root", "a", "b"))
-                runs.append(TaskRunEvidence(child, f"run-{index}"))
-    evidence = LearningEvidenceSet(tuple(records), ())
-    def build(start):
-        return build_action_strategies(evidence, build_mutation_learning_evidence(evidence, tuple(mutations)),
-            (ActionRequest(roots[0], QUALITY_IMPROVEMENT, ("improves", "flat", "request_error")),),
-            seed_root_task_ids=roots, task_runs=runs, explicit_self_correlations=checks,
-            quality_observation_start=datetime.fromisoformat(start))
-    strategy = build("2026-08-01T00:00:00+00:00").records[0]
-    assert strategy.preferred_actions == ("improves",)
-    assert strategy.deprioritized_actions == ("flat",)
-    assert next(item for item in strategy.actions if item.action == "request_error").resolved_count == 0
-    assert build("2026-09-01T00:00:00+00:00").records[0].preferred_actions == ()
+    result = build_action_observations(
+        evidence, mutations, seed_root_task_ids=("parent",), run_task_ids=frozenset({"child"}),
+        explicit_self_correlations=(formal("parent"), formal("child", status, other=other)),
+    )
+    assert [(item.target_name, item.outcome) for item in result] == [(QUALITY_IMPROVEMENT, expected)]
 
 
 def test_quality_budget_survives_descendant_changes_and_separates_accounts_settings_and_reservations():

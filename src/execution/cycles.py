@@ -4,7 +4,7 @@ import json
 import sqlite3
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 
@@ -17,7 +17,7 @@ from execution.catalog import load_generation_catalog
 from execution.combo_enhancement import load_combo_enhancement_leaves
 from execution.idea_planning import (
     field_relatives_from,
-    load_combo_variants,
+    load_combo_pool,
     load_enabled_field_profiles,
     no_field_relatives,
 )
@@ -36,13 +36,9 @@ from execution.self_correlation import load_self_correlation_references, load_ac
 from execution.cycle_schedule import scheduled_cycle_number
 from execution.runs import remaining_automated_run_backtests
 from execution.progress import phase
+from generation.catalog import GenerationCatalog
 from generation.parser import parse_formula
-from learning.action_effects import (
-    ActionRequest,
-    TaskRunEvidence,
-    build_action_strategies,
-    quality_parent_eligible,
-)
+from learning.action_effects import quality_parent_eligible
 from learning.evidence import (
     build_learning_evidence,
     build_mutation_learning_evidence,
@@ -64,20 +60,8 @@ from learning.quality_proximity import (
 )
 from learning.seed_correlation import submitted_seed
 from learning.signal_duplicates import SignalDuplicate
-from evaluation.correlation import CORRELATION_CALENDAR_YEARS, MIN_CORRELATION_INTERVALS
-from learning.pnl import PnlCorrelations
-from persistence.pnl import list_pnl_series
-from learning.diagnosis import (
-    LEARNING_WINDOW_DAYS,
-    MAX_LEARNING_OUTCOMES,
-    PRESCRIPTIONS,
-    PROBLEM_LABELS,
-    learn_prescriptions,
-    mutation_outcome,
-)
 from persistence.backtests import (
     backtest_was_cancelled_before_submission,
-    BacktestMutationRecord,
     BacktestSnapshot,
     get_backtest_task,
     list_backtest_mutations,
@@ -92,10 +76,8 @@ from persistence.runs import (
     AutomatedRunBacktestRecord,
     AutomatedRunRecord,
     get_automated_run,
-    list_all_automated_run_backtests,
     list_automated_run_backtests,
 )
-from persistence.seeds import list_signal_seeds
 from persistence.submissions import (
     list_platform_submitted_alphas,
 )
@@ -180,7 +162,7 @@ def plan_automated_cycle(
             # The persisted task set IS the frozen plan. Re-running selection here
             # would let late results or later submissions rewrite that plan.
             recovered = _required_snapshots(connection, current_links)
-            _action_evidence_cutoff(created_at, recovered)
+            _timestamp(created_at, "automated_cycle_created_at_invalid")
             _validate_frozen_cycle(run, recovered)
             return AutomatedCyclePlan(
                 run_id=run.run_id,
@@ -203,11 +185,6 @@ def plan_automated_cycle(
                 ),
                 recovered=True,
             )
-        if run.self_correlation_plan_json is not None:
-            return _prepare_sc_research_cycle(
-                database_path, run, cycle_number=cycle_number, created_at=created_at,
-            )
-
         allocation_policy = get_run_allocation(connection, run.run_id)
         if allocation_policy is None:
             raise ValueError("automated_run_allocation_missing:start_a_new_run")
@@ -238,10 +215,7 @@ def plan_automated_cycle(
             catalog, enabled_profiles[0], enabled_field_ids=enabled_profiles[1],
         ) if idea_percent and enabled_profiles is not None else None
         field_relatives = field_relatives_from(enabled_profiles) or no_field_relatives
-        combo_variants = load_combo_variants(
-            connection, catalog, account_scope=run.account_scope,
-        ) if idea_pool is not None else ()
-        evidence_cutoff = _timestamp(created_at, "action_effect_cutoff_invalid")
+        evidence_cutoff = _timestamp(created_at, "automated_cycle_created_at_invalid")
         historical_tasks = list_backtest_tasks(connection)
         reserved_tasks = tuple(task for task in historical_tasks
                                if not backtest_was_cancelled_before_submission(task))
@@ -288,17 +262,6 @@ def plan_automated_cycle(
             and field.field_id not in not_signals
         )
         planning_mutations = list_backtest_mutations(connection)
-        prescriptions = _learned_prescriptions(
-            planning_mutations, completed_by_task_id,
-            account_scope=run.account_scope, observed_at=evidence_cutoff,
-            connection=connection,
-        )
-        changed = {problem: families for problem, families in prescriptions.items()
-                   if families != PRESCRIPTIONS[problem]}
-        if changed:
-            phase(cycle_number, 1, "变异处方已按近 30 天结果调整：" + "；".join(
-                f"{PROBLEM_LABELS[problem]} → {'、'.join(families)}"
-                for problem, families in sorted(changed.items())))
         effective_exploration_reserve = (
             requested_backtests * allocation_policy.exploration_percent + 99
         ) // 100 if not run.optimization_only else 0
@@ -411,7 +374,7 @@ def plan_automated_cycle(
             internal_field_candidates=exploration_fields,
             rotation_key=f"{run.run_id}|{cycle_number}",
             field_relatives=field_relatives,
-            prescriptions=prescriptions,
+            field_profiles=enabled_profiles[0] if enabled_profiles is not None else None,
             enhancement_leaves=enhancement_leaves,
             group_candidates=groups,
             reserved_tasks=reserved_tasks,
@@ -487,54 +450,6 @@ def plan_automated_cycle(
                     )
                 )
         improvement_sources = tuple(signal_source_items)
-        action_completed = tuple(
-            snapshot
-            for snapshot in completed
-            if _timestamp(
-                snapshot.task.finished_at,
-                "action_effect_finished_at_invalid",
-            )
-            <= evidence_cutoff
-        )
-        action_evidence = build_learning_evidence(action_completed)
-        action_mutation_evidence = build_mutation_learning_evidence(
-            action_evidence,
-            planning_mutations,
-        )
-        targets_by_parent = {
-            record.parent_task_id: record for record in optimization_targets.records
-        }
-        action_strategies = build_action_strategies(
-            action_evidence,
-            action_mutation_evidence,
-            tuple(
-                ActionRequest(
-                    parent_task_id=source.branch_task_id,
-                    target_name=target.name,
-                    candidate_actions=tuple(
-                        capacity.family for capacity in source.family_capacities
-                    ),
-                )
-                for source in improvement_sources
-                for target in targets_by_parent[source.branch_task_id].targets
-            ),
-            seed_root_task_ids=tuple(
-                seed.root_task_id
-                for seed in list_signal_seeds(connection)
-                if _timestamp(
-                    seed.promoted_at,
-                    "action_effect_seed_timestamp_invalid",
-                )
-                <= evidence_cutoff
-            ),
-            task_runs=tuple(
-                TaskRunEvidence(task_id=link.task_id, run_id=link.run_id)
-                for link in list_all_automated_run_backtests(connection)
-            ),
-            sc_observation_start=evidence_cutoff - timedelta(days=30),
-            quality_observation_start=evidence_cutoff - timedelta(days=30),
-            explicit_self_correlations=explicit_checks,
-        )
         rotation_key = f"{run.run_id}:{cycle_number}"
         source_allocation = allocate_backtest_sources(
             requested_count=requested_backtests,
@@ -542,7 +457,6 @@ def plan_automated_cycle(
             improvement_sources=improvement_sources,
             settings_evidence=parent_evidence,
             optimization_targets=optimization_targets,
-            action_strategies=action_strategies,
             account_scope=run.account_scope,
             rotation_key=rotation_key,
             direction_validation_count=len(direction_candidates),
@@ -575,7 +489,8 @@ def plan_automated_cycle(
             direction_candidates=direction_candidates,
             idea_pool=idea_pool,
             idea_percent=idea_percent,
-            combo_variants=combo_variants,
+            combo_pool=load_combo_pool(connection, account_scope=run.account_scope)
+            if idea_pool is not None else None,
         )
         selected_candidates = candidate_plan.candidates
     prepared = prepare_automated_candidate_backtest_batch(
@@ -621,31 +536,6 @@ def plan_automated_cycle(
     )
 
 
-def _prepare_sc_research_cycle(
-    database_path: str | Path, run: AutomatedRunRecord, *, cycle_number: int, created_at: str,
-) -> AutomatedCyclePlan:
-    from execution.sc_research import SelfCorrelationResearchPlan
-    plan = SelfCorrelationResearchPlan.from_json(run.self_correlation_plan_json)
-    candidates = plan.candidates[(cycle_number - 1) * 2:cycle_number * 2]
-    if len(candidates) != 2:
-        raise ValueError("sc_research_cycle_invalid")
-    settings = BacktestSettings.from_platform_dict(json.loads(plan.settings_json))
-    prepared = prepare_automated_candidate_backtest_batch(
-        database_path, run_id=run.run_id,
-        candidates=tuple(AutomatedCandidateBacktest(c, settings) for c in candidates),
-        created_at=created_at, cycle_number=cycle_number,
-    )
-    phase(cycle_number, 2, "SC 定向研究：已冻结本批两条任务，共用原父代额度")
-    return AutomatedCyclePlan(
-        run_id=run.run_id, cycle_number=cycle_number, planned_source_allocation=None,
-        catalog_fingerprint=plan.catalog_fingerprint, requested_generation_count=2,
-        requested_backtest_count=2, exploration_backtest_count=0,
-        structural_evolution_backtest_count=0, local_polishing_backtest_count=0,
-        backtests=tuple(sorted(prepared, key=lambda s: (s.task.formula_fingerprint, s.task.settings_json))),
-        recovered=False,
-    )
-
-
 def _required_snapshots(
     connection: sqlite3.Connection,
     links: tuple[AutomatedRunBacktestRecord, ...],
@@ -657,22 +547,6 @@ def _required_snapshots(
             raise ValueError("automated_run_backtest_task_missing")
         snapshots.append(snapshot)
     return tuple(snapshots)
-
-
-def _action_evidence_cutoff(
-    created_at: str,
-    current_snapshots: tuple[BacktestSnapshot, ...],
-) -> datetime:
-    requested = _timestamp(created_at, "action_effect_cutoff_invalid")
-    if not current_snapshots:
-        return requested
-    existing_values = {snapshot.task.created_at for snapshot in current_snapshots}
-    if len(existing_values) != 1:
-        raise ValueError("automated_cycle_recovery_created_at_conflict")
-    return _timestamp(
-        existing_values.pop(),
-        "automated_cycle_recovery_created_at_invalid",
-    )
 
 
 def _eligible_improvement_parent_task_ids(
@@ -717,6 +591,10 @@ def _required_running_run(
 
 
 def _validate_frozen_cycle(run, snapshots: tuple[BacktestSnapshot, ...]) -> None:
+    created_at = {snapshot.task.created_at for snapshot in snapshots}
+    if len(created_at) != 1:
+        raise ValueError("automated_cycle_recovery_created_at_conflict")
+    _timestamp(created_at.pop(), "automated_cycle_recovery_created_at_invalid")
     policy = BacktestSettingsPolicy.from_config_dict(
         json.loads(run.settings_policy_json)
     )
@@ -744,64 +622,6 @@ def _cycle_seed_start(run_id: str, cycle_number: int) -> int:
 
 def _stable_seed(identity: str) -> int:
     return int.from_bytes(sha256(identity.encode("utf-8")).digest()[:8], "big")
-
-
-def _learned_prescriptions(
-    mutations: tuple[BacktestMutationRecord, ...],
-    completed_by_task_id: dict[str, BacktestSnapshot],
-    *,
-    account_scope: str,
-    observed_at: datetime,
-    connection: sqlite3.Connection | None = None,
-) -> dict[str, tuple[str, ...]]:
-    """Problem -> actions, from this account's mutations finished in the learning window.
-
-    With a connection, an apparent cure whose PnL is identical to its parent's is not
-    counted (see IDENTICAL_PNL_CORRELATION).
-    """
-    window_start = observed_at - timedelta(days=LEARNING_WINDOW_DAYS)
-    recent: list[tuple[datetime, BacktestMutationRecord]] = []
-    for mutation in mutations:
-        child = completed_by_task_id.get(mutation.child_task_id)
-        parent = completed_by_task_id.get(mutation.parent_task_id)
-        if (child is None or parent is None or child.result is None or parent.result is None
-                or child.task.account_scope != account_scope or not child.task.finished_at):
-            continue
-        try:
-            finished = datetime.fromisoformat(child.task.finished_at)
-        except ValueError:
-            continue
-        if finished.utcoffset() is None or not window_start <= finished <= observed_at:
-            continue
-        recent.append((finished, mutation))
-    recent.sort(key=lambda item: (item[0], item[1].child_task_id), reverse=True)
-    outcomes = []
-    cured: list[tuple[int, BacktestMutationRecord]] = []
-    for _, mutation in recent[:MAX_LEARNING_OUTCOMES]:
-        outcome = mutation_outcome(completed_by_task_id[mutation.parent_task_id].result,
-                                   completed_by_task_id[mutation.child_task_id].result,
-                                   mutation.action)
-        if outcome is not None:
-            if outcome.cured:
-                cured.append((len(outcomes), mutation))
-            outcomes.append(outcome)
-    if cured and connection is not None:
-        # Only apparent cures need the PnL check, so the curves read stay few.
-        alpha = {task_id: completed_by_task_id[task_id].task.platform_alpha_id
-                 for _, mutation in cured for task_id in (mutation.parent_task_id, mutation.child_task_id)}
-        correlations = PnlCorrelations(list_pnl_series(
-            connection, account_scope=account_scope,
-            platform_alpha_ids=frozenset(value for value in alpha.values() if value)))
-        for index, mutation in cured:
-            parent_alpha, child_alpha = alpha[mutation.parent_task_id], alpha[mutation.child_task_id]
-            value = None if not parent_alpha or not child_alpha else correlations.correlation(
-                (account_scope, parent_alpha), (account_scope, child_alpha),
-                minimum_intervals=MIN_CORRELATION_INTERVALS, calendar_years=CORRELATION_CALENDAR_YEARS)
-            outcomes[index] = mutation_outcome(
-                completed_by_task_id[mutation.parent_task_id].result,
-                completed_by_task_id[mutation.child_task_id].result,
-                mutation.action, parent_child_correlation=value)
-    return learn_prescriptions(outcomes)
 
 
 # Regions that span several countries; elsewhere country and currency are one group.

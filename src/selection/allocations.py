@@ -26,11 +26,6 @@ from generation.transformations import (
     STRUCTURAL_TRANSFORMATION_FAMILIES,
     TEMPORAL_PERSISTENCE_REFRAME,
 )
-from learning.action_effects import (
-    ACTION_STRATEGY_EXPLOITATION,
-    ActionStrategy,
-    ActionStrategySet,
-)
 from learning.diagnosis import follows_prescription
 from learning.optimization_targets import (
     OptimizationTarget,
@@ -57,10 +52,12 @@ LOW_SUB_UNIVERSE_SHARPE_STRUCTURAL_FAMILIES = (
     TEMPORAL_PERSISTENCE_REFRAME,
 )
 MAX_QUALIFIED_EVOLUTION_BACKTESTS_PER_LINEAGE = 2
-# Probe, then learn: one cycle gives one parent at most this many tries of one family,
-# so an untested prescription costs a few backtests before its results feed the next
-# cycle's learning, instead of a parent's whole allowance. Unused slots go to exploration.
+# Cap each family's use of the parent budget. Spare slots return to exploration.
 MAX_FAMILY_ATTEMPTS_PER_PARENT_PER_CYCLE = 3
+_STRUCTURAL_FAMILY_LIMITS = {
+    GROUP_RELATIVE_REFRAME: 1,
+    TEMPORAL_PERSISTENCE_REFRAME: 2,
+}
 INITIAL_SC_TRIALS_PER_FAMILY = 2
 # A qualified parent already passes every check: its work is to raise Sharpe and
 # Fitness, not to look for a new idea. Over six focused-optimization runs (10-22..23)
@@ -89,9 +86,6 @@ QUALIFIED_EVOLUTION_FAMILIES = (
     *STRUCTURAL_TRANSFORMATION_FAMILIES,
     *SELF_CORRELATION_REPAIR_FAMILIES,
 )
-_QUALIFIED_SC_ONLY_FAMILIES = frozenset(
-    set(QUALIFIED_EVOLUTION_FAMILIES) - set(QUALIFIED_QUALITY_FAMILIES)
-    - set(SELF_CORRELATION_REPAIR_FAMILIES))
 IMPROVEMENT_FAMILIES_BY_STAGE = {
     STRUCTURAL_EVOLUTION_STAGE: (*STRUCTURAL_TRANSFORMATION_FAMILIES, *INTERNAL_EDIT_FAMILIES,
                                  *DECAY_LADDER_FAMILIES),
@@ -168,7 +162,6 @@ def allocate_backtest_sources(
     improvement_sources: tuple[SignalImprovementSource, ...],
     settings_evidence: ParentSettingsEvidenceSet,
     optimization_targets: ParentOptimizationTargetSet,
-    action_strategies: ActionStrategySet,
     account_scope: str,
     rotation_key: str,
     self_correlation_percent: int,
@@ -203,8 +196,6 @@ def allocate_backtest_sources(
         raise ValueError("source_allocation_evidence_invalid")
     if not isinstance(optimization_targets, ParentOptimizationTargetSet):
         raise ValueError("source_allocation_optimization_targets_invalid")
-    if not isinstance(action_strategies, ActionStrategySet):
-        raise ValueError("source_allocation_action_strategies_invalid")
     if (
         isinstance(direction_validation_count, bool)
         or not isinstance(direction_validation_count, int)
@@ -271,11 +262,6 @@ def allocate_backtest_sources(
             raise ValueError("source_allocation_optimization_parent_duplicated")
         targets_by_branch[record.parent_task_id] = record
 
-    strategies_by_target = _action_strategies_by_target(
-        action_strategies,
-        account_scope=account_scope,
-    )
-
     targets_by_root: dict[
         str,
         dict[str, list[OptimizationTarget | None]],
@@ -296,18 +282,6 @@ def allocate_backtest_sources(
         allocation_targets = [target for target in allocation_targets if not (
             _quality_allocation(source, target) and source.quality_remaining == 0
         )]
-        expected_defects = tuple(
-            sorted(target.name for target in target_record.targets if target.name != QUALITY_IMPROVEMENT)
-        )
-        for target in target_record.targets:
-            strategy = strategies_by_target.get(
-                (branch_task_id, target.name)
-            )
-            if strategy is not None and (
-                strategy.settings_key != target_record.settings_key
-                or strategy.defect_checks != expected_defects
-            ):
-                raise ValueError("source_allocation_action_strategy_mismatch")
         targets_by_root.setdefault(source.root_task_id, {})[
             branch_task_id
         ] = allocation_targets
@@ -369,7 +343,6 @@ def allocate_backtest_sources(
     selected = _round_robin_roots(
         ranked_by_root,
         source_by_branch=source_by_branch,
-        strategies_by_target=strategies_by_target,
         capacity=improvement_capacity,
         sc_capacity=min((requested_count * self_correlation_percent + 99) // 100, improvement_capacity),
         rotation_key=rotation_key,
@@ -425,7 +398,6 @@ def _round_robin_roots(
     ],
     *,
     source_by_branch: dict[str, SignalImprovementSource],
-    strategies_by_target: dict[tuple[str, str], ActionStrategy],
     capacity: int,
     sc_capacity: int,
     rotation_key: str,
@@ -475,16 +447,19 @@ def _round_robin_roots(
         for root_task_id, ranked_branches in ranked_by_root.items()
         for branch_task_id, _targets in ranked_branches
     }
-    remaining_by_family = {
-        (source.branch_task_id, family.family): (
-            family.available_leaf_count
-            if family.family not in SELF_CORRELATION_REPAIR_FAMILIES
-            or family.family in allowed_self_correlation_families(source.self_correlation)
-            else 0
-        )
-        for source in source_by_branch.values()
-        for family in source.family_capacities
-    }
+    remaining_by_family: dict[tuple[str, str], int] = {}
+    for source in source_by_branch.values():
+        for item in source.family_capacities:
+            family = item.family
+            available = item.available_leaf_count
+            if (family in SELF_CORRELATION_REPAIR_FAMILIES
+                    and family not in allowed_self_correlation_families(source.self_correlation)):
+                available = 0
+            if family_cap is not None and family not in _UNCAPPED_FAMILIES:
+                available = min(available, family_cap)
+                if source.stage == STRUCTURAL_EVOLUTION_STAGE:
+                    available = min(available, _STRUCTURAL_FAMILY_LIMITS.get(family, family_cap))
+            remaining_by_family[source.branch_task_id, family] = available
     remaining_by_parent = {
         source.branch_task_id: source.parent_remaining_attempts
         for source in source_by_branch.values()
@@ -502,11 +477,7 @@ def _round_robin_roots(
         for family in source.family_capacities
         if family.family in SELF_CORRELATION_RESEARCH_FAMILIES
     }
-    exploited_contexts: set[
-        tuple[str, str, str, tuple[str, ...], str]
-    ] = set()
     sc_selected = 0
-    cycle_family_counts: dict[tuple[str, str], int] = {}
     while len(selected) < capacity:
         # Spend existing improvement slots on eligible SC repairs first, rotating
         # across roots. This is the research priority, not a learned quality score.
@@ -569,9 +540,6 @@ def _round_robin_roots(
                 selected_target: OptimizationTarget | None = None
                 selected_family: str | None = None
                 selected_target_position = target_position
-                selected_exploitation_context: (
-                    tuple[str, str, str, tuple[str, ...], str] | None
-                ) = None
                 for target_offset in range(len(targets)):
                     current_position = target_position + target_offset
                     target = targets[current_position % len(targets)]
@@ -579,23 +547,6 @@ def _round_robin_roots(
                             and source.quality_budget_key is not None
                             and quality_remaining[source.quality_budget_key] <= 0):
                         continue
-                    strategy = (
-                        strategies_by_target.get(
-                            (branch_task_id, target.name)
-                        )
-                        if target is not None
-                        else None
-                    )
-                    exploitation_context = (
-                        _action_strategy_context(root_task_id, strategy)
-                        if strategy is not None
-                        else None
-                    )
-                    use_preference = bool(
-                        strategy is not None
-                        and strategy.mode == ACTION_STRATEGY_EXPLOITATION
-                        and exploitation_context not in exploited_contexts
-                    )
                     initial_families = tuple(
                         family for family in SELF_CORRELATION_RESEARCH_FAMILIES
                         if source.self_correlation is not None and sc_capacity > 0
@@ -616,9 +567,7 @@ def _round_robin_roots(
                             allowed_self_correlation_families(source.self_correlation)
                             if prefer_sc_repair
                             else tuple(f for f in _candidate_families_for_target(target, source)
-                                       if f not in SELF_CORRELATION_REPAIR_FAMILIES
-                                       and not (source.stage == QUALIFIED_EVOLUTION_STAGE
-                                                and f in _QUALIFIED_SC_ONLY_FAMILIES))
+                                       if f not in SELF_CORRELATION_REPAIR_FAMILIES)
                         ),
                         attempted_by_family={
                             item.family: attempted_by_family[
@@ -629,8 +578,6 @@ def _round_robin_roots(
                         rotation_key=rotation_key,
                         parent_task_id=branch_task_id,
                         slot=len(selected),
-                        action_strategy=strategy,
-                        use_preference=use_preference,
                         prescribed=source.prescribed_families,
                     )
                     family = next(
@@ -650,12 +597,6 @@ def _round_robin_roots(
                     selected_target = target
                     selected_family = family
                     selected_target_position = current_position
-                    if (
-                        use_preference and not initial_research
-                        and strategy is not None
-                        and family in strategy.preferred_actions
-                    ):
-                        selected_exploitation_context = exploitation_context
                     break
                 if selected_family is None:
                     continue
@@ -670,11 +611,6 @@ def _round_robin_roots(
                 if prefer_sc_repair or selected_family in SELF_CORRELATION_REPAIR_FAMILIES:
                     sc_selected += 1
                 remaining_by_family[(branch_task_id, selected_family)] -= 1
-                if family_cap is not None and selected_family not in _UNCAPPED_FAMILIES:
-                    family_key = (branch_task_id, selected_family)
-                    cycle_family_counts[family_key] = cycle_family_counts.get(family_key, 0) + 1
-                    if cycle_family_counts[family_key] >= family_cap:
-                        remaining_by_family[family_key] = 0
                 remaining_by_parent[branch_task_id] -= 1
                 if (_quality_allocation(source, selected_target)
                         and source.quality_budget_key is not None):
@@ -691,8 +627,6 @@ def _round_robin_roots(
                     scheduled_research_by_family[(branch_task_id, selected_family)] = (
                         scheduled_research_by_family.get((branch_task_id, selected_family), 0) + 1
                     )
-                if selected_exploitation_context is not None:
-                    exploited_contexts.add(selected_exploitation_context)
                 if source.stage == QUALIFIED_EVOLUTION_STAGE:
                     qualified_evolution_counts[root_task_id] += 1
                 target_positions[(root_task_id, branch_task_id)] = (
@@ -739,23 +673,30 @@ def _target_request_blocked(
         for target in targets:
             if any(
                 blocked_by_family.get(family, 0) > 0
-                for family in _candidate_families_for_target(target, source)
+                for family in (*_candidate_families_for_target(target, source),
+                               *allowed_self_correlation_families(source.self_correlation))
             ):
                 return True
     return False
+
+
+def allowed_quality_families(grade: str | None) -> tuple[str, ...]:
+    """Shared by generation and allocation. SC slots have their own allowed actions."""
+    if grade is None or grade in FINE_TUNING_MINIMUM_GRADES:
+        return QUALIFIED_QUALITY_FAMILIES
+    return tuple(f for f in QUALIFIED_QUALITY_FAMILIES if f not in QUALIFIED_FINE_TUNING_FAMILIES)
 
 
 def _candidate_families_for_target(
     target: OptimizationTarget | None,
     source: SignalImprovementSource,
 ) -> tuple[str, ...]:
-    # An unknown grade is not evidence of a weak parent and keeps every family.
-    fine_tuning_closed = (source.stage == QUALIFIED_EVOLUTION_STAGE and source.grade is not None
-                          and source.grade not in FINE_TUNING_MINIMUM_GRADES)
+    if source.stage == QUALIFIED_EVOLUTION_STAGE:
+        allowed = allowed_quality_families(source.grade)
+        return tuple(item.family for item in source.family_capacities if item.family in allowed)
     source_families = tuple(item.family for item in source.family_capacities
                             if (item.family not in SELF_CORRELATION_REPAIR_FAMILIES
-                                or item.family in allowed_self_correlation_families(source.self_correlation))
-                            and not (fine_tuning_closed and item.family in QUALIFIED_FINE_TUNING_FAMILIES))
+                                or item.family in allowed_self_correlation_families(source.self_correlation)))
     if target is not None and target.name == "SELF_CORRELATION":
         return tuple(family for family in source_families if family != COMPLEMENTARY_SIGNAL_REFRAME)
     if target is None or target.name != "LOW_SUB_UNIVERSE_SHARPE":
@@ -925,33 +866,12 @@ def _candidate_family_order(
     rotation_key: str,
     parent_task_id: str,
     slot: int,
-    action_strategy: ActionStrategy | None,
-    use_preference: bool,
     prescribed: tuple[str, ...] = (),
 ) -> tuple[str, ...]:
     comparison_counts = (
         _action_comparison_counts(target) if target is not None else {}
     )
-    preferred = (
-        set(action_strategy.preferred_actions)
-        if action_strategy is not None and use_preference
-        else set()
-    )
-    deprioritized = (
-        set(action_strategy.deprioritized_actions)
-        if action_strategy is not None
-        else set()
-    )
-    sc_success_rates = {
-        item.action: item.safe_progress_count / item.resolved_count
-        for item in action_strategy.actions
-        if item.action in preferred and item.resolved_count > 0
-    } if target is not None and target.name == "SELF_CORRELATION" and action_strategy is not None else {}
-    # Learned preferences outrank the diagnosis; the diagnosis outranks plain rotation,
-    # except on the exploration slots that keep other fixes findable. A planned combo
-    # (only present for a qualified parent) comes right after learned preferences: it
-    # lifted 9 of 12 qualified parents while local edits of GOOD parents lifted none,
-    # and a lineage merge is the one planned step toward EXCELLENT (2026-10-22).
+    # Planned combos lead. Exploration and SC slots ignore the diagnosis.
     aimed = (
         set(prescribed)
         if prescribed and (target is None or target.name != "SELF_CORRELATION")
@@ -962,14 +882,8 @@ def _candidate_family_order(
         sorted(
             transformations,
             key=lambda action: (
-                (
-                    0
-                    if action in preferred
-                    else 2 if action in deprioritized else 1
-                ),
                 0 if action in COMBO_ENHANCEMENT_FAMILIES else 1,
                 0 if action in aimed else 1,
-                -sc_success_rates.get(action, 0.0),
                 comparison_counts.get(action, 0),
                 attempted_by_family.get(action, 0),
                 _rotation_identity(
@@ -981,49 +895,6 @@ def _candidate_family_order(
                 ),
             ),
         )
-    )
-
-
-def _action_strategies_by_target(
-    action_strategies: ActionStrategySet,
-    *,
-    account_scope: str,
-) -> dict[tuple[str, str], ActionStrategy]:
-    built: dict[tuple[str, str], ActionStrategy] = {}
-    for strategy in action_strategies.records:
-        if not isinstance(strategy, ActionStrategy):
-            raise ValueError("source_allocation_action_strategies_invalid")
-        if strategy.account_scope != account_scope:
-            continue
-        identity = (strategy.parent_task_id, strategy.target_name)
-        if identity in built:
-            raise ValueError("source_allocation_action_strategy_duplicated")
-        action_names = tuple(item.action for item in strategy.actions)
-        if (
-            not strategy.parent_task_id.strip()
-            or not strategy.settings_key.strip()
-            or (strategy.target_name != QUALITY_IMPROVEMENT and strategy.target_name not in strategy.defect_checks)
-            or (strategy.target_name == QUALITY_IMPROVEMENT and bool(strategy.defect_checks))
-            or len(set(action_names)) != len(action_names)
-            or not set(strategy.preferred_actions) <= set(action_names)
-            or not set(strategy.deprioritized_actions) <= set(action_names)
-            or set(strategy.preferred_actions) & set(strategy.deprioritized_actions)
-        ):
-            raise ValueError("source_allocation_action_strategies_invalid")
-        built[identity] = strategy
-    return built
-
-
-def _action_strategy_context(
-    root_task_id: str,
-    strategy: ActionStrategy,
-) -> tuple[str, str, str, tuple[str, ...], str]:
-    return (
-        root_task_id,
-        strategy.account_scope,
-        strategy.settings_key,
-        strategy.defect_checks,
-        strategy.target_name,
     )
 
 

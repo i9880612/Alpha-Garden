@@ -53,7 +53,12 @@ export default function SubmissionPage() {
         <Form.Item><Button type="primary" disabled={!canOperate || !candidates.data} loading={pending} onClick={submit}>{zh ? "开始提交" : "Start submitting"}</Button></Form.Item>
       </Form>
       <Typography.Paragraph type="secondary">{zh ? "未完成的提交会先恢复；如有中断的回测，会先收尾。没有待处理项时直接结束。" : "Unfinished submissions are resumed first. Interrupted research is settled before submission; no pending work ends processing."}</Typography.Paragraph>
-      <Typography.Text type="secondary">{ranked ? (zh ? "按评级、综合分、夏普从高到低逐条提交，每交一条重新计算候选；正在专项优化的公式只纳入 Excellent 及以上。" : "Submits one at a time by grade, then Fitness, then Sharpe, re-reading candidates after each; formulas still being optimized join only from Excellent up.") : grade === "SPECTACULAR" ? (zh ? "从 Spectacular 队列中选择当前可提交的候选。" : "Currently eligible candidates from the Spectacular queue.") : (zh ? "从合格归档中选择该评级当前可提交的公式，按相关性和 10% 改善条件保护提交顺序。" : "Currently eligible archived formulas at this grade, ordered to preserve correlation and 10% improvement opportunities.")}</Typography.Text>
+      <Typography.Text type="secondary">
+        {zh ? "按评级、年度稳健性、综合分、夏普依次排序。每成功提交一条，系统都会重新筛选候选。" : "Candidates are ranked by grade, yearly stability, Fitness, then Sharpe. The list is recalculated after each successful submission."}
+        {ranked ? (zh ? "仍在优化的公式仅纳入 Excellent 及以上评级。" : " Only formulas graded Excellent or higher are included while still in optimization.")
+          : grade === "SPECTACULAR" ? (zh ? "候选来自 Spectacular 队列。" : " Candidates come from the Spectacular queue.")
+          : (zh ? "候选来自合格归档中的所选评级。" : " Candidates come from the selected grade in the qualified archive.")}
+      </Typography.Text>
     </Card>
     <Tabs items={[
       { key: "queue", label: zh ? "待提交候选" : "Candidates", children: <div className="ag-list-table"><FormulaTable {...candidates} zh={zh} page={page} pageSize={pageSize} onOpen={setTaskId} onPage={(nextPage, nextSize) => { setPage(nextSize === pageSize ? nextPage : 1); setPageSize(nextSize); }} /></div> },

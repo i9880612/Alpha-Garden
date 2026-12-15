@@ -84,9 +84,9 @@ Explore (idea templates + random) → qualified formulas become seeds → mutati
 
 - **Exploration**: most exploration slots come from 27 idea templates in 7 families; the rest are 1–2 layer shallow random probes.
 - **Seeds and lineages**: independent qualified formulas become seeds and are researched along their lineage. Each formula has up to 20 mutation attempts; each root lineage has up to 80 quality-research backtests.
-- **Mutation and diagnosis**: the parent's weak spot (turnover, returns, Sharpe) picks which mutations to try first.
+- **Mutation and diagnosis** use fixed rules based on the parent's turnover, returns and Sharpe. Past success rates do not change action priorities.
 - **Combo enhancement**: a qualified parent is combined with a low-correlation companion from a different signal source (`<= 4` total terms), filtered for half-period and yearly robustness with variance-shrunk weights.
-- **SC control & PnL**: seed admission, companion choice, queue checks and submissions compare locally with the platform rule (correlation ≥0.7 fails unless Sharpe is at least 10% higher); PnL persists only for the 5 research-consuming categories while unstored curves load live in formula details.
+- **SC control & PnL**: seed admission, companion choice, queue checks and submissions compare locally with the platform rule (correlation ≥0.7 fails unless Sharpe is at least 10% higher); PnL is stored for four research uses. Other curves load on demand in formula details.
 - **Submission**: ordered by grade → yearly robustness → Fitness → Sharpe; only the peak formula of each lineage is submitted.
 
 Full details: [Research rules (Chinese)](docs/research-rules.zh-CN.md).
@@ -106,7 +106,7 @@ Full details: [Research rules (Chinese)](docs/research-rules.zh-CN.md).
 | Local storage usage & prune preview | `alpha-garden storage inspect` / `storage prune --dry-run` |
 | Open the console | `alpha-garden web` |
 
-SC-directed research, rate limits, storage pruning and maintenance are covered in the [Operations guide (Chinese)](docs/operations.zh-CN.md).
+Rate limits, storage pruning and maintenance are covered in the [Operations guide (Chinese)](docs/operations.zh-CN.md).
 
 ## Development
 

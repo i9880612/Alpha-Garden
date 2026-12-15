@@ -109,6 +109,22 @@ class OrdinarySignalDuplicateTests(unittest.TestCase):
             self.assertEqual(load_ordinary_signal_duplicates(connection, candidates, account_scope="other",
                 observed_at=datetime.fromisoformat("2026-09-09T00:00:00+00:00"), explicit_checks=(), submitted_alphas=()), ())
 
+    def test_qualified_duplicate_uses_fitness_then_current_sc_can_change_the_choice(self):
+        from tests.learning.test_seed_correlation import reference
+        checks = tuple(BacktestCheckRecord(name, "PASS", None, None, None) for name in (
+            "LOW_SHARPE", "LOW_FITNESS", "LOW_SUB_UNIVERSE_SHARPE"))
+        high_fit, high_sharpe = checked("a", 1.5), checked("b", 1.7)
+        candidates = (replace(high_fit, result=replace(high_fit.result, fitness=1.6, checks=checks)),
+                      replace(high_sharpe, result=replace(high_sharpe.result, checks=checks)))
+        with open_database(self.database_path) as connection:
+            for name in ("a", "b", "ref"):
+                save_pnl_series(connection, series(name, [math.sin(i) for i in range(300)]))
+            for refs, expected in (((), "a"), ((reference("ref"),), "b")):
+                duplicates = load_ordinary_signal_duplicates(connection, candidates, account_scope="account",
+                    observed_at=datetime.fromisoformat("2026-09-09T00:00:00+00:00"),
+                    explicit_checks=(), submitted_alphas=refs)
+                self.assertEqual([item.representative_task_id for item in duplicates], [expected])
+
     def test_current_check_states_and_submitted_status_keep_repair_routes_separate(self):
         candidates = tuple(replace(checked(name, 1.5), task=replace(checked(name, 1.5).task, formula=f"rank({name})"),
             result=replace(checked(name, 1.5).result,

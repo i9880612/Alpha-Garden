@@ -32,6 +32,8 @@
 
 ## 场景 2：日常运行、暂停与恢复
 
+普通批次在既有额度内处理 SC 修复。历史独立 SC 专项记录只供查阅，不能按普通批次恢复。评级提升专项仍使用 `alpha-garden run -opt`。
+
 - **启动与自动提交**：`run` 每次新建一个批次并自动收尾已停止的旧批次；**正式提交默认关闭**，只有命令行显式加 `--auto-submit` 才会在周期末自动提（网页启动一律不自动提）。
 - **暂停与浏览器关闭**：网页上的暂停会让引擎在安全边界完成当前请求后停下，不丢已完成成果；关闭浏览器不会中断正在运行的任务。
 - **恢复原则**：用 `alpha-garden resume <run_id>` 沿用原配置继续，直接读取冻结任务而不重新生成；已发出去向不明的请求先核对状态，不盲目重发。修改设置后只作用于后续新启动的运行。
@@ -65,14 +67,9 @@ alpha-garden storage prune --apply --retention-days 30 --vacuum
 ---
 
 <details>
-<summary>展开：低频维护（SC 定向研究、研究反馈、导出与旧库升级）</summary>
+<summary>展开：低频维护（研究反馈、导出与旧库升级）</summary>
 
-- **SC 定向研究**：针对仅 SC 失败且剩余 `>= 6` 次额度的父代，先预览后执行（自动关闭提交、每批 2 条共 3 批）：
-  ```powershell
-  alpha-garden sc-plan <父任务ID>
-  alpha-garden run 3 --sc-parent <父任务ID> --sc-plan-key <指纹>
-  ```
-- **研究反馈统计**：`alpha-garden research-status <run_id>` 只读查看各来源的冻结/送测/合格/拒收数与近 30 天质量动作分布。
+- **研究反馈统计**：`alpha-garden research-status <run_id>` 只读查看各来源的冻结/送测/合格/拒收数与本次运行近 30 天内的质量改善、无进展、冲突及待定数量。这些统计仅供查看。
 - **导出已提交清单**：`alpha-garden export-submitted` 根据本地已确认事实重建 `data/submitted-formulas.md`。
 - **网页操作日志**：每次网页操作最多在内存中保留 500 条日志，重启清空，不影响数据库已保存的成果。
 - **历史旧库升级**：运行命令**不会自动修改库结构**；旧库如需补表升级，须在确认授权后于同一 `BEGIN IMMEDIATE` 事务内显式执行 `src/persistence/schema.py` 中对应的增量升级函数（分表分页升级可直接执行 `alpha-garden init --upgrade-catalog-storage`）。

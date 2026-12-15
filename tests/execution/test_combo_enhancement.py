@@ -26,7 +26,7 @@ from generation.catalog import (
     OperatorParameter,
     WindowDefinition,
 )
-from generation.combo_enhancement import COMBO_ENHANCEMENT, companion_marker
+from generation.combo_enhancement import COMBO_ENHANCEMENT
 from generation.parser import parse_formula
 from persistence.backtests import (
     BacktestMutationRecord,
@@ -74,15 +74,39 @@ class ComboEnhancementCompanionTests(unittest.TestCase):
             parent = complete_candidate(connection, prepare_candidate(connection), grade="AVERAGE")
             companion = self._companion(connection)
             other = self._companion(connection, sharpe=0.9)
-            marker = companion_marker(parse_formula(companion.task.formula).expression)
+            twin = self._companion(connection, sharpe=0.95)
+            self._replace_curve(connection, twin, self._increments(connection, companion))
+            marker = f"zscore({companion.task.formula})"
             for _ in range(MAX_LINEAGES_PER_COMPANION):
                 user = complete_candidate(connection, prepare_candidate(connection), grade="AVERAGE")
                 child = prepare_candidate(connection)
                 create_backtest_mutation(connection, BacktestMutationRecord(
                     child.task.task_id, user.task.task_id, COMBO_ENHANCEMENT, "formula",
                     user.task.formula, f"zscore({user.task.formula})+{marker}"))
-            offered = self._offered(connection, (parent,))
+            with patch("execution.combo_enhancement.MAX_COMPANIONS", 1):
+                offered = self._offered(connection, (parent,))
         self.assertEqual(offered[parent.task.platform_alpha_id], [other.task.platform_alpha_id])
+
+    def test_only_the_added_term_counts_once_per_parent(self):
+        with open_database(self.database_path) as connection:
+            parent = complete_candidate(connection, prepare_candidate(connection), grade="AVERAGE")
+            companion = self._companion(connection)
+            term = f"zscore({companion.task.formula})"
+            user = complete_candidate(connection, prepare_candidate(connection), grade="AVERAGE")
+            for weight in (1, 2, 3):
+                child = prepare_candidate(connection)
+                create_backtest_mutation(connection, BacktestMutationRecord(
+                    child.task.task_id, user.task.task_id, COMBO_ENHANCEMENT, "formula",
+                    user.task.formula, f"zscore({user.task.formula}) - {weight} * {term}"))
+            for _ in range(MAX_LINEAGES_PER_COMPANION):
+                another = prepare_candidate(connection)
+                child = prepare_candidate(connection)
+                create_backtest_mutation(connection, BacktestMutationRecord(
+                    child.task.task_id, another.task.task_id, COMBO_ENHANCEMENT, "formula",
+                    another.task.formula, f"zscore({another.task.formula})+zscore(rank(open)+{term})"))
+            offered = self._offered(connection, (parent, user))
+        self.assertEqual(offered[parent.task.platform_alpha_id], [companion.task.platform_alpha_id])
+        self.assertFalse(offered[user.task.platform_alpha_id])
 
     def test_near_copies_of_one_companion_idea_count_once(self):
         with open_database(self.database_path) as connection:

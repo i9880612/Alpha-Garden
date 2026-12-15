@@ -13,6 +13,7 @@ if str(SRC_ROOT) not in sys.path:
 
 from execution.backtests import (
     apply_backtest_detail,
+    fail_backtest_task,
     prepare_backtest_task,
     record_backtest_yearly_stats,
     record_submission_accepted,
@@ -22,7 +23,8 @@ from execution.backtest_batches import (
     prepare_automated_candidate_backtest_batch,
 )
 from execution.catalog import load_generation_catalog
-from execution.idea_planning import field_profiles_path, load_combo_variants, load_idea_pool
+from execution.cycles import plan_automated_cycle
+from execution.idea_planning import field_profiles_path, load_combo_pool, load_idea_pool
 from execution.progress import LOGGER_NAME
 from execution.runs import (
     AutomatedRunLimits,
@@ -30,6 +32,7 @@ from execution.runs import (
     start_automated_run,
 )
 from generation.candidate import exploration_candidate
+from generation.ideas import plan_combo_variants
 from generation.parser import parse_formula
 from persistence.catalog import (
     FieldCatalogContext,
@@ -302,9 +305,57 @@ class IdeaRunAndBatchTests(unittest.TestCase):
                 sharpe=1.8, yearly_sharpes=(2.8, 2.6, 2.0, -0.2, 0.0),
                 curve=lambda aid: independent_series(aid, account=ACCOUNT),
             )
-            variants = load_combo_variants(connection, catalog, account_scope=ACCOUNT)
+            pool = load_combo_pool(connection, account_scope=ACCOUNT)
+            variants = plan_combo_variants(pool.parents, catalog, tried_pairs=pool.tried_pairs)
         self.assertEqual(len(variants), 1)
         self.assertNotIn("returns", variants[0].formula)
+
+    def test_cycle_prefers_untried_pair_using_only_this_accounts_started_combos(self):
+        import math
+
+        write_profiles(self.database_path, _ALL_REVIEWED)
+        with open_database(self.database_path) as connection:
+            # The old volume signal has decayed. Its flipped PnL matches close.
+            for field, family, sharpe, wave in (
+                ("close", "price_action", 1.8, 0.11),
+                ("volume", "price_action", -1.5, 0.11),
+                ("vwap", "valuation", 1.7, 0.53),
+                ("returns", "valuation", 0.8, 0.97),
+            ):
+                direction = 1 if sharpe > 0 else -1
+                changes = [direction * math.sin(i * wave) for i in range(300)]
+                self._completed_idea_parent(
+                    connection, formula=f"rank({field})", family=family, template_id=field,
+                    sharpe=sharpe, yearly_sharpes=(-2, -2, -2, 0, 0) if sharpe < 0 else (sharpe,) * 5,
+                    curve=lambda aid: series(aid, changes, account=ACCOUNT),
+                )
+            for scope, formula, sent in (
+                (ACCOUNT, "-2*rank(volume)-rank(vwap)", True),
+                ("other-account", "rank(returns)+rank(volume)", True),
+                (ACCOUNT, "rank(volume)+rank(returns)", False),
+            ):
+                task = prepare_backtest_task(
+                    connection, account_scope=scope, formula=formula,
+                    settings={"delay": 1}, created_at=SYNCED_AT,
+                ).task
+                record_formula_idea(connection, FormulaIdeaRecord(
+                    task.task_id, "combo", "combo", ("volume", "vwap" if "vwap" in formula else "returns"), "test"))
+                if sent:
+                    record_submission_accepted(connection, task.task_id, remote_id=f"sim-{scope}",
+                                               observed_at=SYNCED_AT)
+                    fail_backtest_task(connection, task.task_id, observed_at=SYNCED_AT,
+                                       failure_message="test", failure_code="platform_pending_timeout")
+            connection.commit()
+
+        run = self._prepare_run(100)
+        start_automated_run(self.database_path, run.run_id, started_at="2026-10-19T00:02:00+00:00")
+        plan = plan_automated_cycle(self.database_path, run_id=run.run_id,
+                                    created_at="2026-10-19T00:03:00+00:00")
+        with open_database(self.database_path) as connection:
+            combos = {i.task_id for i in list_formula_ideas(connection) if i.template_id == "combo"}
+        (chosen,) = [item.task.formula for item in plan.backtests if item.task.task_id in combos]
+        self.assertIn("rank(close)", chosen)
+        self.assertIn("rank(returns)", chosen)
 
 
 if __name__ == "__main__":

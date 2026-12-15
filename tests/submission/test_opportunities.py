@@ -67,6 +67,16 @@ def test_does_not_protect_an_opportunity_already_blocked_by_submissions():
                                           curves("a", "old", "submitted")) == ("a",)
 
 
+def test_blocked_higher_grade_does_not_hide_a_passing_lineage_peak_but_unknown_stays_protected():
+    good, blocked = formula("good", 1.7), formula("blocked", 1.6, "EXCELLENT")
+    roots = {"good": "root", "blocked": "root"}
+    refs = (reference("ref", sharpe=1.5),)
+    assert select_submission_opportunities((good,), (blocked,), refs,
+        curves("good", "blocked", "ref"), lineage_roots=roots) == ("good",)
+    assert select_submission_opportunities((good,), (blocked,), refs,
+        curves("good", "ref"), lineage_roots=roots) == ()
+
+
 def test_two_references_must_both_allow_the_candidate():
     a = formula("a", 1.65)
     assert select_submission_opportunities((a,), (),

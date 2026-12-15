@@ -9,7 +9,6 @@ from learning.seed_correlation import assess_seed_correlation
 from persistence.backtests import get_backtest_task
 from persistence.pnl import list_pnl_series
 from persistence.database import open_database
-from persistence.runs import get_automated_run, get_automated_run_backtest_by_task
 from persistence.submission_checks import SubmissionCheckRecord, get_submission_check, save_submission_check
 from persistence.submissions import (
     canonical_submission_json, get_formal_submission_attempt,
@@ -24,17 +23,11 @@ from worldquant.client import WorldQuantClient, WorldQuantRequestError
 
 
 MAX_SUBMISSION_CHECK_ATTEMPTS = 3
-MAX_RESEARCH_SUBMISSION_CHECK_ATTEMPTS = 6
 DEFERRED_SUBMISSION_CHECK_SECONDS = 600
 
 
 def remaining_submission_check_seconds(connection, snapshot, observed_at: str, *, include_deferred: bool = False) -> float | None:
-    research_only = _is_research_check(connection, snapshot.task.task_id)
-    if research_only:
-        if (snapshot.task.status != "completed" or snapshot.task.platform_alpha_id is None
-                or snapshot.result is None):
-            return None
-    elif not local_formal_submission_eligible(snapshot):
+    if not local_formal_submission_eligible(snapshot):
         return None
     if get_formal_submission_attempt(connection, snapshot.task.task_id) is not None:
         return None
@@ -45,15 +38,13 @@ def remaining_submission_check_seconds(connection, snapshot, observed_at: str, *
     saved = get_submission_check(connection, snapshot.task.task_id)
     if saved is None:
         return 0.0
-    if not research_only and LOCAL_SUBMISSION_CHECKS and _is_local_record(saved):
+    if LOCAL_SUBMISSION_CHECKS and _is_local_record(saved):
         # A local check needs no platform read; one waiting for a curve is rechecked on
         # the deferred path and never holds the batch back.
         if saved.retry_not_before is None or not include_deferred:
             return None
         return max(0.0, (datetime.fromisoformat(saved.retry_not_before)
                          - datetime.fromisoformat(observed_at)).total_seconds())
-    if research_only and saved.attempt_count >= MAX_RESEARCH_SUBMISSION_CHECK_ATTEMPTS:
-        return None
     if saved.attempt_count >= MAX_SUBMISSION_CHECK_ATTEMPTS and not include_deferred:
         return None
     retry_at = saved.retry_not_before
@@ -62,7 +53,7 @@ def remaining_submission_check_seconds(connection, snapshot, observed_at: str, *
         # pending result remains usable without rewriting history on reads.
         if (saved.attempt_count < MAX_SUBMISSION_CHECK_ATTEMPTS
                 or saved.payload_json is None
-                or not _check_needs_retry(assess_formal_check_payload(json.loads(saved.payload_json)), research_only)):
+                or assess_formal_check_payload(json.loads(saved.payload_json)).state != "pending"):
             return None
         retry_at = (datetime.fromisoformat(saved.observed_at)
                     + timedelta(seconds=DEFERRED_SUBMISSION_CHECK_SECONDS)).isoformat()
@@ -70,8 +61,7 @@ def remaining_submission_check_seconds(connection, snapshot, observed_at: str, *
                      - datetime.fromisoformat(observed_at)).total_seconds())
 
 
-# Ordinary checks are decided locally (see _check_locally). The platform path stays for
-# research runs, which need the platform's own self-correlation numbers.
+# Queue checks use local PnL. Formal submissions still require a fresh platform check.
 LOCAL_SUBMISSION_CHECKS = True
 # What check_completed_backtest did: nothing due, a local check, or a platform read.
 LOCAL_CHECK = "local"
@@ -99,8 +89,7 @@ def check_completed_backtest(
             return None
         previous = get_submission_check(connection, task_id)
         attempts = previous.attempt_count + 1 if previous else 1
-        research_only = _is_research_check(connection, task_id)
-    if not research_only and LOCAL_SUBMISSION_CHECKS:
+    if LOCAL_SUBMISSION_CHECKS:
         _check_locally(database_path, snapshot, attempts=attempts, observed_at=observed_at,
                        recovered=recovered)
         return LOCAL_CHECK
@@ -111,7 +100,7 @@ def check_completed_backtest(
         error_code = None
         assessment = assess_formal_check_payload(observation.payload)
         state = assessment.state
-        retryable = _check_needs_retry(assessment, research_only)
+        retryable = state == "pending"
         retry_after = observation.retry_after_seconds
     except (WorldQuantRequestError, WorldQuantProtocolError) as exc:
         if isinstance(exc, WorldQuantRequestError) and (
@@ -123,8 +112,7 @@ def check_completed_backtest(
         retryable = isinstance(exc, WorldQuantProtocolError) or exc.retryable
         retry_after = getattr(exc, "retry_after_seconds", None)
     retry_at = None
-    exhausted = research_only and attempts >= MAX_RESEARCH_SUBMISSION_CHECK_ATTEMPTS
-    if retryable and not exhausted:
+    if retryable:
         interval = (30.0 * attempts if attempts < MAX_SUBMISSION_CHECK_ATTEMPTS
                     else DEFERRED_SUBMISSION_CHECK_SECONDS)
         retry_at = (datetime.fromisoformat(observed_at)
@@ -146,8 +134,6 @@ def check_completed_backtest(
     deferred = retry_at is not None and attempts >= MAX_SUBMISSION_CHECK_ATTEMPTS
     if deferred:
         label += "；已安排延后自动复查，不阻塞回测"
-    elif retryable and exhausted:
-        label += "；SC 研究检查重试额度耗尽，保留待定证据"
     logging.getLogger("execution.progress").info(
         "%s入队检查 %s：%s", "旧" if recovered else "本批", snapshot.task.platform_alpha_id, label,
         extra={"transient": retry_at is not None and not deferred},
@@ -213,28 +199,15 @@ def _is_local_record(record: SubmissionCheckRecord) -> bool:
     return isinstance(payload, dict) and payload.get("source") == "local"
 
 
-def _is_research_check(connection, task_id: str) -> bool:
-    """The frozen owning run determines eligibility on every execution path."""
-    link = get_automated_run_backtest_by_task(connection, task_id)
-    owner = get_automated_run(connection, link.run_id) if link is not None else None
-    return owner is not None and owner.self_correlation_plan_json is not None
-
-
-def _check_needs_retry(assessment, research_only: bool) -> bool:
-    return assessment.state == "pending" or (research_only
-        and dict(assessment.statuses).get("SELF_CORRELATION") not in {"PASS", "FAIL"})
-
-
-def next_deferred_submission_check(connection, *, account_scope: str, observed_at: str,
-                                   run_id: str | None = None) -> tuple[str, float] | None:
+def next_deferred_submission_check(connection, *, account_scope: str, observed_at: str) -> tuple[str, float] | None:
     """Select saved retryable work and its delay without changing any evidence."""
     rows = connection.execute(
         "SELECT c.task_id FROM submission_checks c JOIN backtest_tasks t ON t.task_id=c.task_id "
         "LEFT JOIN automated_run_backtests b ON b.task_id=c.task_id "
-        "WHERE t.account_scope=? AND t.status='completed' "
+        "LEFT JOIN automated_runs r ON r.run_id=b.run_id "
+        "WHERE t.account_scope=? AND t.status='completed' AND r.self_correlation_plan_json IS NULL "
         "AND (c.attempt_count>=? OR json_extract(c.payload_json, '$.source')='local') "
-        "AND (? IS NULL OR b.run_id=?) "
-        "ORDER BY c.observed_at, c.task_id", (account_scope, MAX_SUBMISSION_CHECK_ATTEMPTS, run_id, run_id),
+        "ORDER BY c.observed_at, c.task_id", (account_scope, MAX_SUBMISSION_CHECK_ATTEMPTS),
     ).fetchall()
     selected = None
     for row in rows:
@@ -247,12 +220,11 @@ def next_deferred_submission_check(connection, *, account_scope: str, observed_a
     return selected
 
 
-def advance_deferred_submission_check(database_path, client, *, account_scope: str, observed_at: str,
-                                      run_id: str | None = None) -> bool:
+def advance_deferred_submission_check(database_path, client, *, account_scope: str, observed_at: str) -> bool:
     """Run at most one due deferred check; True only if it read the platform."""
     with open_database(database_path) as connection:
         selected = next_deferred_submission_check(connection, account_scope=account_scope,
-                                                  observed_at=observed_at, run_id=run_id)
+                                                  observed_at=observed_at)
     return selected is not None and selected[1] == 0 and check_completed_backtest(
         database_path, client, selected[0], observed_at=observed_at, recovered=True, include_deferred=True,
     ) == PLATFORM_CHECK

@@ -15,14 +15,16 @@ from generation.field_profiles import (
     load_field_profiles,
     reconcile_field_profiles,
 )
+from generation.formula import Expression
 from generation.ideas import (
     COMBO_MIN_ABS_SHARPE,
     COMBO_TEMPLATE_ID,
     ComboParent,
+    ComboPool,
     IdeaVariant,
     IdeaVariantPool,
     build_idea_variant_pool,
-    plan_combo_variants,
+    combo_parent_expressions,
 )
 from generation.parser import FormulaSyntaxError, parse_formula
 from persistence.backtests import list_backtest_yearly_stats
@@ -98,13 +100,12 @@ def field_relatives_from(loaded: tuple[FieldProfileSet, frozenset[str]] | None) 
     return FieldRelatives(*loaded) if loaded is not None else None
 
 
-def load_combo_variants(
+def load_combo_pool(
     connection: sqlite3.Connection,
-    catalog: GenerationCatalog,
     *,
     account_scope: str,
-) -> tuple[IdeaVariant, ...]:
-    """Combos from this account's completed single-template backtests with daily PnL."""
+) -> ComboPool:
+    """Load eligible parents and recover attempted pairs from this account's template history."""
     rows = connection.execute(
         """SELECT i.task_id, i.template_id, i.family, i.field_ids_json, i.hypothesis,
                   t.formula, t.platform_alpha_id, r.sharpe
@@ -122,7 +123,7 @@ def load_combo_variants(
         (account_scope, COMBO_TEMPLATE_ID, COMBO_MIN_ABS_SHARPE),
     ).fetchall()
     if len(rows) < 2:
-        return ()
+        return ComboPool(())
     yearly_by_task = list_backtest_yearly_stats(connection, task_ids=frozenset(row[0] for row in rows))
     series = {
         record.platform_alpha_id: _daily_changes(record.points)
@@ -134,10 +135,8 @@ def load_combo_variants(
         if record.points
     }
     parents = []
+    by_expression: dict[Expression, ComboParent | None] = {}
     for task_id, template_id, family, field_ids_json, hypothesis, formula, alpha_id, sharpe in rows:
-        stability = assess_yearly_stability(yearly_by_task.get(task_id), overall_sharpe=sharpe)
-        if stability is not None and not stability.companion_stable:
-            continue
         daily = series.get(alpha_id)
         if not daily:
             continue
@@ -145,15 +144,38 @@ def load_combo_variants(
             expression = parse_formula(formula).expression
         except FormulaSyntaxError:
             continue
-        parents.append(ComboParent(
+        parent = ComboParent(
             variant=IdeaVariant(
                 template_id=template_id, family=family, hypothesis=hypothesis,
                 field_ids=tuple(json.loads(field_ids_json)), window=None, expression=expression,
             ),
             sharpe=float(sharpe),
             daily_pnl=daily,
-        ))
-    return plan_combo_variants(parents, catalog)
+        )
+        # A decaying parent still describes an old attempt. Ambiguous matches
+        # cannot identify which backtest supplied the signal.
+        by_expression[expression] = parent if expression not in by_expression else None
+        stability = assess_yearly_stability(yearly_by_task.get(task_id), overall_sharpe=sharpe)
+        if stability is None or stability.companion_stable:
+            parents.append(parent)
+
+    tried = []
+    for (formula,) in connection.execute(
+        """SELECT t.formula FROM formula_ideas i JOIN backtest_tasks t USING (task_id)
+           WHERE t.account_scope = ? AND i.template_id = ?
+             AND t.submission_started_at IS NOT NULL""",
+        (account_scope, COMBO_TEMPLATE_ID),
+    ):
+        try:
+            pair = combo_parent_expressions(parse_formula(formula).expression)
+        except FormulaSyntaxError:
+            continue
+        if pair is None:
+            continue
+        first, second = (by_expression.get(term) for term in pair)
+        if first is not None and second is not None:
+            tried.append((first, second))
+    return ComboPool(tuple(parents), tuple(tried))
 
 
 def _daily_changes(points: tuple[tuple[str, float], ...]) -> dict[str, float]:

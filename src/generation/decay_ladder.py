@@ -2,7 +2,7 @@
 
 The platform's decay setting is a linear decay of the final alpha values, so
 ``ts_decay_linear(parent, n)`` adds n days of decay without touching the run's settings
-(lineages, budgets and learning are all keyed by settings and stay comparable). Rungs are
+(lineages and budgets are keyed by settings). Rungs are
 offered smallest first: the first round showed that heavy smoothing cuts turnover but
 also halves returns, so a high-turnover parent climbs only as far as it needs.
 """

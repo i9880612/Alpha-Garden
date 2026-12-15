@@ -41,7 +41,8 @@ from generation.combo_enhancement import (
     ComboEnhancementLeaf,
     EnhancementSignal,
     additive_terms,
-    companion_markers,
+    added_companion_term,
+    companion_terms,
     has_signal_diversity,
     iter_combo_enhancement_leaves,
 )
@@ -95,32 +96,27 @@ def load_combo_enhancement_leaves(
     parents = tuple(p for p in parents if p.result is not None and p.task.platform_alpha_id)
     if not parents:
         return ComboEnhancementPlan({})
-    companions = _companions(connection, account_scope)
+    used_by_term: dict[str, set[str]] = defaultdict(set)
+    for parent_id, before, after in connection.execute(
+        """SELECT m.parent_task_id, m.before, m.after FROM backtest_mutations m
+           JOIN backtest_tasks t ON t.task_id = m.child_task_id
+           WHERE t.account_scope = ? AND m.action = ?""", (account_scope, COMBO_ENHANCEMENT),
+    ):
+        term = added_companion_term(before, after)
+        if term is not None:
+            used_by_term[term].add(parent_id)
+    companions = _companions(connection, account_scope, used_by_term)
     lineage = _lineage_roots(mutations)
     merge_sources, lineage_peaks = _merge_sources(connection, account_scope, lineage)
     if not companions and not merge_sources:
         return ComboEnhancementPlan({})
     parent_pnl = _daily_series(connection, account_scope,
                                frozenset(p.task.platform_alpha_id for p in parents))
-    used: dict[str, set[str]] = defaultdict(set)
-    markers = {companion.alpha_id: companion_markers(companion.expression) for companion in companions}
-    for mutation in mutations:
-        if mutation.action != COMBO_ENHANCEMENT:
-            continue
-        for alpha_id, texts in markers.items():
-            # Added by this step: in the child but not already in the parent.
-            if any(text in mutation.after and text not in mutation.before for text in texts):
-                used[alpha_id].add(mutation.parent_task_id)
-    for mutation in mutations:
-        if mutation.action != COMBO_ENHANCEMENT:
-            continue
-        for alpha_id, (source, _) in merge_sources.items():
-            if any(text in mutation.after and text not in mutation.before
-                   for text in companion_markers(source.expression)):
-                used[alpha_id].add(mutation.parent_task_id)
     references = _reference_curves(connection, account_scope, lineage)
     companion_by_id = {companion.alpha_id: companion for companion in companions}
     companion_by_id.update({alpha_id: source for alpha_id, (source, _) in merge_sources.items()})
+    used = {alpha_id: _companion_parents(signal, used_by_term)
+            for alpha_id, signal in companion_by_id.items()}
     merged_alphas: set[str] = set()
     merges = 0
     offered: Counter[str] = Counter()
@@ -357,7 +353,13 @@ def _merge_sources(connection: sqlite3.Connection, account_scope: str, lineage
     return sources, peaks
 
 
-def _companions(connection: sqlite3.Connection, account_scope: str) -> tuple[EnhancementSignal, ...]:
+def _companion_parents(signal: EnhancementSignal, used_by_term: Mapping[str, set[str]]) -> set[str]:
+    return {parent for term in companion_terms(signal.expression) for parent in used_by_term.get(term, ())}
+
+
+def _companions(
+    connection: sqlite3.Connection, account_scope: str, used_by_term: Mapping[str, set[str]],
+) -> tuple[EnhancementSignal, ...]:
     rows = connection.execute(
         """SELECT t.task_id, t.formula, t.platform_alpha_id, r.sharpe, r.fitness, r.returns, r.turnover
            FROM formula_ideas i
@@ -375,6 +377,7 @@ def _companions(connection: sqlite3.Connection, account_scope: str) -> tuple[Enh
     yearly_by_task = list_backtest_yearly_stats(connection, task_ids=frozenset(row[0] for row in rows))
     series = _daily_series(connection, account_scope, frozenset(row[2] for row in rows))
     leaders: list[EnhancementSignal] = []
+    available: list[EnhancementSignal] = []
     for task_id, formula, alpha_id, sharpe, fitness, returns, turnover in rows:
         stability = assess_yearly_stability(yearly_by_task.get(task_id), overall_sharpe=sharpe)
         if stability is not None and not stability.companion_stable:
@@ -391,10 +394,15 @@ def _companions(connection: sqlite3.Connection, account_scope: str) -> tuple[Enh
             continue
         metrics = (BacktestMetrics(sharpe, fitness, returns, turnover)
                    if None not in (fitness, returns, turnover) else None)
-        leaders.append(EnhancementSignal(alpha_id, expression, daily, metrics))
-        if len(leaders) == MAX_COMPANIONS:
+        leader = EnhancementSignal(alpha_id, expression, daily, metrics)
+        # An exhausted idea still blocks its near-copies, but takes no available slot.
+        leaders.append(leader)
+        if len(_companion_parents(leader, used_by_term)) >= MAX_LINEAGES_PER_COMPANION:
+            continue
+        available.append(leader)
+        if len(available) == MAX_COMPANIONS:
             break
-    return tuple(leaders)
+    return tuple(available)
 
 
 def _daily_series(connection, account_scope, alpha_ids) -> dict[str, dict[str, float]]:

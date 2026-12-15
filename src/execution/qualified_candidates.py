@@ -6,6 +6,10 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from execution.quality_research import load_quality_budgets
 
+from learning.evidence import LearningEvidenceSet
+from learning.quality import qualified_order_key
+from learning.seed_correlation import assess_seed_correlation
+from learning.seeds import SIGNAL_TARGET_CHECKS, signal_branch_is_safe
 from learning.qualified_evolution import QualifiedEvolutionRecord, assess_qualified_evolution
 from learning.pnl import PnlCorrelations
 from persistence.backtests import (
@@ -15,7 +19,7 @@ from persistence.backtests import (
 )
 from persistence.submission_checks import list_submission_checks
 from persistence.submission_queue import list_formal_submission_queue
-from persistence.pnl import list_pnl_series, shared_pnl_reads
+from persistence.pnl import PnlSeriesRecord, list_pnl_series, shared_pnl_reads
 from persistence.qualified_archive import list_qualified_alpha_archive
 from persistence.submissions import (
     PlatformSubmittedAlphaRecord, list_formal_submission_formulas, list_platform_submitted_alphas,
@@ -73,9 +77,11 @@ def load_submittable_qualified_candidates(
 ) -> tuple[BacktestSnapshot, ...]:
     """The archive page and manual submission use exactly the same current steps."""
     archived = {record.task_id for record in list_qualified_alpha_archive(connection)}
-    ids = set(load_submission_opportunity_ids(connection, account_scope=account_scope)) & archived
-    return tuple(s for s in list_completed_backtests(connection, task_ids=frozenset(ids))
-                 if s.result.grade in BELOW_TARGET_GRADES)
+    plan = load_submission_opportunity_ids(connection, account_scope=account_scope)
+    snapshots = {s.task.task_id: s for s in list_completed_backtests(
+        connection, task_ids=frozenset(plan).intersection(archived),
+    ) if s.result.grade in BELOW_TARGET_GRADES}
+    return tuple(snapshots[task_id] for task_id in plan if task_id in snapshots)
 
 
 def _lineage_roots(
@@ -174,13 +180,19 @@ def load_submission_opportunity_ids(
     return plans[key]
 
 
+def _passed_check_times(connection: sqlite3.Connection) -> dict[str, str]:
+    return {record.task_id: record.observed_at for record in list_submission_checks(connection)
+            if assess_formal_check_payload(
+                json.loads(record.payload_json) if record.payload_json else None,
+            ).state == "passed"}
+
+
 def _plan_submission_opportunities(
     connection: sqlite3.Connection, *, account_scope: str,
     include_optimization: bool, reserved_task_id: str | None,
 ) -> tuple[str, ...]:
-    passed_ids = {record.task_id for record in list_submission_checks(connection)
-                  if assess_formal_check_payload(json.loads(record.payload_json)
-                     if record.payload_json else None).state == "passed"}
+    checked_at = _passed_check_times(connection)
+    passed_ids = set(checked_at)
     if reserved_task_id:
         passed_ids.add(reserved_task_id)
     checked = tuple(s for s in list_completed_backtests(connection, task_ids=frozenset(passed_ids))
@@ -188,18 +200,17 @@ def _plan_submission_opportunities(
                     and s.result.grade in BELOW_TARGET_GRADES | {"SPECTACULAR"})
     if not checked:
         return ()
-    references = list_platform_submitted_alphas(connection, account_scope=account_scope)
+    references, series = _qualified_curves(connection, checked)
     consumed = {normalize_submitted_formula(formula) for account, formula
                 in list_formal_submission_formulas(connection) if account == account_scope}
     submitted_ids = {ref.platform_alpha_id for ref in references}
     consumed.update(ref.normalized_formula for ref in references)
-    series = list_pnl_series(connection, platform_alpha_ids=frozenset(
-        [s.task.platform_alpha_id for s in checked] + [r.platform_alpha_id for r in references]),
-        account_scope=account_scope)
     correlations = _shared_correlations(series)
     mutations = list_backtest_mutations(connection)
+    archived = {r.task_id: r.archived_at for r in list_qualified_alpha_archive(connection)}
     decisions = {r.task_id: r for r in assess_qualified_evolution(
-        checked, mutations, list_started_backtest_task_ids(connection), series, correlations=correlations,
+        checked, mutations, list_started_backtest_task_ids(connection), series,
+        correlations=correlations, references=references, archived_at=archived, checked_at=checked_at,
         quality_remaining={task: budget.unspent for task, budget in load_quality_budgets(
             connection, checked, mutations=mutations).items()})}
     available = tuple(s for s in checked if s.task.task_id == reserved_task_id or (
@@ -211,12 +222,11 @@ def _plan_submission_opportunities(
         mutation.parent_task_id for mutation in mutations
         if mutation.child_task_id in unsettled_tasks
     }
-    archived = {r.task_id for r in list_qualified_alpha_archive(connection)}
     queued = {r.task_id for r in list_formal_submission_queue(connection, account_scope=account_scope)}
     candidates = tuple(s for s in available if s.task.task_id not in unsettled_parents and (
         s.task.task_id == reserved_task_id or s.task.task_id in queued
         or decisions[s.task.task_id].retired and s.task.task_id in archived
-        or include_optimization and not decisions[s.task.task_id].retired))
+        or include_optimization and s.task.task_id not in archived and not decisions[s.task.task_id].retired))
     protected = tuple(s for s in available if s.task.task_id != reserved_task_id
                       and not decisions[s.task.task_id].retired and s.task.task_id not in queued)
     return select_submission_opportunities(
@@ -228,25 +238,52 @@ def _plan_submission_opportunities(
     )
 
 
+def _qualified_curves(
+    connection: sqlite3.Connection, snapshots: tuple[BacktestSnapshot, ...],
+) -> tuple[tuple[PlatformSubmittedAlphaRecord, ...], tuple[PnlSeriesRecord, ...]]:
+    accounts = sorted({s.task.account_scope for s in snapshots})
+    references = tuple(ref for account in accounts
+                       for ref in list_platform_submitted_alphas(connection, account_scope=account))
+    series = tuple(record for account in accounts for record in list_pnl_series(
+        connection, account_scope=account, platform_alpha_ids=frozenset(
+            [s.task.platform_alpha_id for s in snapshots if s.task.account_scope == account
+             and s.task.platform_alpha_id is not None]
+            + [r.platform_alpha_id for r in references if r.account_scope == account])))
+    return references, series
+
+
+def load_frontier_priorities(
+    connection: sqlite3.Connection, completed: tuple[BacktestSnapshot, ...], evidence: LearningEvidenceSet,
+) -> dict[str, tuple]:
+    """Only qualified branches compete on submission quality. SC repair stays available."""
+    ids = {r.task_id for r in evidence.records
+           if SIGNAL_TARGET_CHECKS <= set(r.passed_checks) and signal_branch_is_safe(r)}
+    if len(ids) < 2:
+        return {}
+    candidates = tuple(s for s in completed if s.task.task_id in ids)
+    references, series = _qualified_curves(connection, candidates)
+    correlations = _shared_correlations(series)
+    return {s.task.task_id: qualified_order_key(
+        s, assess_seed_correlation(s, references, series, correlations=correlations).state,
+    ) for s in candidates}
+
+
 def load_qualified_evolution(
     connection: sqlite3.Connection, *, excluded_task_ids: frozenset[str] = frozenset(),
     mutations: tuple[BacktestMutationRecord, ...] | None = None,
 ) -> tuple[QualifiedEvolutionRecord, ...]:
     """Read individual checked candidates and retirement from the original facts."""
-    passed_ids = set()
-    for check in list_submission_checks(connection):
-        if check.task_id in excluded_task_ids:
-            continue
-        payload = json.loads(check.payload_json) if check.payload_json else None
-        if assess_formal_check_payload(payload).state == "passed":
-            passed_ids.add(check.task_id)
-    checked = tuple(snapshot for snapshot in list_completed_backtests(connection, task_ids=frozenset(passed_ids))
+    checked_at = _passed_check_times(connection)
+    passed_ids = frozenset(checked_at) - excluded_task_ids
+    checked = tuple(snapshot for snapshot in list_completed_backtests(connection, task_ids=passed_ids)
                     if local_formal_submission_eligible(snapshot))
     eligible = {s.task.task_id for s in _unconsumed_candidates(connection, checked)}
+    references, series = _qualified_curves(connection, checked)
     decisions = assess_qualified_evolution(
         checked, list_backtest_mutations(connection) if mutations is None else mutations,
         list_started_backtest_task_ids(connection) - excluded_task_ids,
-        list_pnl_series(connection, platform_alpha_ids=frozenset(s.task.platform_alpha_id for s in checked)),
+        series, references=references, correlations=_shared_correlations(series),
+        checked_at=checked_at, archived_at={r.task_id: r.archived_at for r in list_qualified_alpha_archive(connection)},
         quality_remaining={task: budget.unspent for task, budget in load_quality_budgets(
             connection, checked, mutations=mutations).items()},
     )

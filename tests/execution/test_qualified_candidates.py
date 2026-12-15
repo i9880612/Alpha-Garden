@@ -81,6 +81,64 @@ class ExhaustedQualifiedCandidatesTests(unittest.TestCase):
         with open_database(self.database_path) as connection:
             initialize_database_schema(connection)
 
+    def test_seed_optimization_rechecks_old_pass_without_spending_or_archiving(self):
+        with open_database(self.database_path) as connection:
+            first = complete_candidate(connection, prepare_candidate(connection), sharpe=1.5)
+            exempt = complete_candidate(connection, prepare_candidate(connection), sharpe=1.65)
+            synchronize_signal_seeds(connection)
+            first_id, exempt_id = first.task.task_id, exempt.task.task_id
+            def active():
+                return set(load_signal_frontiers(connection, optimization_only=True).active_branch_task_ids)
+            self.assertEqual(active(), {first_id, exempt_id})
+            record_platform_submitted_alphas(connection, (PlatformSubmittedAlphaRecord(
+                "group-account", "ref", "rank(open)", "ACTIVE", ARCHIVED, False,
+                {"id": "ref", "status": "ACTIVE", "dateSubmitted": ARCHIVED, "hidden": False,
+                 "regular": {"code": "rank(open)"}, "is": {"sharpe": 1.5}}, ARCHIVED),))
+            before = connection.total_changes
+            self.assertFalse(active())
+            self.assertEqual({r.correlation_state for r in load_qualified_evolution(connection)}, {"pending"})
+            self.assertEqual(connection.total_changes, before)
+            x = [math.sin(i) for i in range(300)]
+            for item in (first, exempt):
+                connection.execute("DELETE FROM platform_pnl_series WHERE platform_alpha_id=?",
+                                   (item.task.platform_alpha_id,))
+                save_pnl_series(connection, series(item.task.platform_alpha_id, x, "group-account"))
+            save_pnl_series(connection, series("ref", x, "group-account"))
+            before = connection.total_changes
+            self.assertEqual(active(), {exempt_id})
+            self.assertEqual({r.task_id: (r.remaining_attempts, r.correlation_state)
+                              for r in load_qualified_evolution(connection)},
+                             {first_id: (20, "failed"), exempt_id: (20, "passed")})
+            self.assertEqual(synchronize_qualified_alpha_archive(connection, observed_at=ARCHIVED), ())
+            self.assertEqual(connection.total_changes, before)
+            self.assertIn(first_id, load_signal_frontiers(connection).active_branch_task_ids)
+
+    def test_qualified_branch_and_archive_agree_on_grade_and_current_sc(self):
+        with open_database(self.database_path) as connection:
+            parent = complete_candidate(connection, prepare_candidate(connection), sharpe=1.7)
+            synchronize_signal_seeds(connection)
+            child = complete_candidate(connection, prepare_candidate(connection, parent=parent),
+                                       grade="EXCELLENT", sharpe=1.5)
+            self.assertEqual(load_signal_frontiers(connection).active_branch_task_ids, (child.task.task_id,))
+            self.assertEqual(load_signal_frontiers(connection, optimization_only=True).active_branch_task_ids,
+                             (child.task.task_id,))
+            record_platform_submitted_alphas(connection, (PlatformSubmittedAlphaRecord(
+                "group-account", "ref", "rank(open)", "ACTIVE", ARCHIVED, False,
+                {"id": "ref", "status": "ACTIVE", "dateSubmitted": ARCHIVED, "hidden": False,
+                 "regular": {"code": "rank(open)"}, "is": {"sharpe": 1.5}}, ARCHIVED),))
+            x = [math.sin(i) for i in range(300)]
+            connection.execute("DELETE FROM platform_pnl_series WHERE platform_alpha_id=?",
+                               (child.task.platform_alpha_id,))
+            save_pnl_series(connection, series(child.task.platform_alpha_id, x, "group-account"))
+            save_pnl_series(connection, series("ref", x, "group-account"))
+            self.assertEqual(load_signal_frontiers(connection).active_branch_task_ids, (parent.task.task_id,))
+            self.assertEqual(load_signal_frontiers(connection, optimization_only=True).active_branch_task_ids,
+                             (parent.task.task_id,))
+            self.assertEqual(synchronize_qualified_alpha_archive(connection, observed_at=ARCHIVED), ())
+            archive_qualified_alpha(connection, task_id=parent.task.task_id, archived_at=ARCHIVED)
+            self.assertFalse(load_signal_frontiers(connection, optimization_only=True).active_branch_task_ids)
+            self.assertNotIn(parent.task.task_id, load_signal_frontiers(connection).active_branch_task_ids)
+
     def test_optimization_and_archive_share_measured_duplicate_retirement_without_rewriting_results(self):
         with open_database(self.database_path) as connection:
             parent = complete_candidate(connection, prepare_candidate(connection))
@@ -111,6 +169,34 @@ class ExhaustedQualifiedCandidatesTests(unittest.TestCase):
             self.assertEqual(connection.execute("SELECT * FROM backtest_results ORDER BY task_id").fetchall(), original_results)
             self.assertEqual(load_submittable_qualified_candidates(connection, account_scope="group-account"), ())
 
+    def test_historical_archive_keeps_its_source_after_quality_order_changes(self):
+        with open_database(self.database_path) as connection:
+            parent = complete_candidate(connection, prepare_candidate(connection), grade="EXCELLENT")
+            synchronize_signal_seeds(connection)
+            child = complete_candidate(connection, prepare_candidate(connection, parent=parent),
+                                       sharpe=1.8, grade="GOOD")
+            self.assertEqual(synchronize_qualified_alpha_archive(connection, observed_at=ARCHIVED), ())
+            # This archive was created when a higher-Sharpe child alone sufficed.
+            archive_qualified_alpha(connection, task_id=parent.task.task_id, archived_at=ARCHIVED)
+            before = connection.total_changes
+            decisions = {r.task_id: r for r in load_qualified_evolution(connection)}
+            previous = decisions[parent.task.task_id]
+            self.assertTrue(previous.retired)
+            self.assertIsNone(previous.replacement_task_id)
+            self.assertEqual(previous.remaining_attempts, 19)
+            self.assertEqual(load_signal_frontiers(connection, optimization_only=True).active_branch_task_ids,
+                             (child.task.task_id,))
+            for include in (True, False):
+                self.assertEqual(load_submission_opportunity_ids(connection, account_scope="group-account",
+                    include_optimization=include), (parent.task.task_id,))
+            self.assertEqual(connection.total_changes, before)
+            # A late check cannot retroactively explain an existing archive.
+            connection.execute("UPDATE submission_checks SET observed_at=? WHERE task_id=?",
+                               ("2026-09-03T00:00:00+00:00", child.task.task_id))
+            for include in (True, False):
+                self.assertNotIn(parent.task.task_id, load_submission_opportunity_ids(
+                    connection, account_scope="group-account", include_optimization=include))
+
     def test_archived_retired_lineage_peaks_are_eligible_across_grades(self):
         with open_database(self.database_path) as connection:
             eligible = set()
@@ -119,7 +205,7 @@ class ExhaustedQualifiedCandidatesTests(unittest.TestCase):
                 archive_qualified_alpha(connection, task_id=parent.task.task_id, archived_at=ARCHIVED)
                 # INFERIOR/AVERAGE parents are superseded by their GOOD-graded
                 # children: a lineage submits only its peak, ranked by the
-                # standing (grade, sharpe, fitness) quality order.
+                # standing grade, annual stability, Fitness and Sharpe order.
                 if grade in {"GOOD", "EXCELLENT"}:
                     eligible.add(parent.task.task_id)
             nineteen = exhausted_parent(connection, attempts=19)

@@ -777,6 +777,48 @@ class SubmissionQueueRunnerTests(unittest.TestCase):
             SubmissionProgress(self.database_path, "group-account", frozenset({chosen})).observe(None)
         self.assertIn("通过1 已交0 未过0 失败0 待定1", output.getvalue())
 
+    def test_queue_keeps_the_steadier_backtest_of_one_formula(self):
+        (_, steady), _ = self._completed_run(
+            ("rank(close)", "rank(close)"),
+            settings=(self.settings, replace(self.settings, neutralization="INDUSTRY")),
+            sharpes=(2.0, 1.9),
+            yearly_sharpes=((3.2, 2.8, 1.9, -0.1, 0.0), (1.7, 1.9, 1.8, 1.9, 1.9)),
+        )
+        with open_database(self.database_path) as connection:
+            self.assertEqual([item.task_id for item in list_formal_submission_queue(connection)], [steady])
+
+    def test_ranked_list_and_queue_claim_both_prefer_yearly_stability(self):
+        from execution.console import ConsolePaths, ConsoleReader
+        from execution.submission_queue import list_ranked_submission_candidates, list_submission_candidates
+
+        (decaying, steady), formulas = self._completed_run(
+            ("rank(close)", "rank(open)"),
+            sharpes=(2.0, 1.9),
+            yearly_sharpes=((3.2, 2.8, 1.9, -0.1, 0.0), (1.7, 1.9, 1.8, 1.9, 1.9)),
+        )
+        with open_database(self.database_path) as connection:
+            connection.execute("UPDATE backtest_results SET fitness=1.95 WHERE task_id=?", (decaying,))
+            ranked = list_ranked_submission_candidates(connection, account_scope="group-account")
+            queue = list_submission_candidates(connection, account_scope="group-account")
+        reader = ConsoleReader(ConsolePaths(self.database_path, POLICY_PATH, Path("config/run.default.json"),
+                                            self.environment_path))
+        for grade in ("RANKED_GOOD", "SPECTACULAR"):
+            page = reader.formulas(category="candidates", grade=grade, page_size=1)
+            self.assertEqual(page["total"], 2)
+            self.assertEqual(page["items"][0]["task_id"], steady)
+        client = SubmissionClient(formulas)
+        advance_submission_queue(
+            self.database_path, client, account_scope="group-account",
+            observed_at="2026-09-04T01:00:00+00:00",
+            authorized_task_ids=frozenset({decaying, steady}),
+        )
+        with open_database(self.database_path) as connection:
+            attempts = list_formal_submission_attempts(connection, account_scope="group-account")
+        self.assertEqual([item.record.task_id for item in ranked], [steady, decaying])
+        self.assertEqual([item.task_id for item in queue], [steady, decaying])
+        self.assertEqual([attempt.task_id for attempt in attempts], [steady])
+        self.assertEqual(client.calls, [])
+
     def test_claim_atomically_moves_work_from_queue_to_attempt(self) -> None:
         task_ids, platform_formulas = self._completed_run(("rank(close)",))
         client = SubmissionClient(platform_formulas)
@@ -1786,6 +1828,7 @@ class SubmissionQueueRunnerTests(unittest.TestCase):
         lineage: tuple[int, int] | None = None,
         max_pending_seconds: int = 60,
         include_yearly_stats: bool = True,
+        yearly_sharpes: tuple[tuple[float, ...], ...] | None = None,
         settings: tuple[BacktestSettings, ...] | None = None,
         grades: tuple[str | None, ...] | None = None,
     ) -> tuple[tuple[str, ...], dict[str, str]]:
@@ -1854,6 +1897,7 @@ class SubmissionQueueRunnerTests(unittest.TestCase):
         snapshot_by_task = {snapshot.task.task_id: snapshot for snapshot in snapshots}
         sharpe_by_task = dict(zip(task_ids, sharpe_values, strict=True))
         grade_by_task = dict(zip(task_ids, grade_values, strict=True))
+        yearly_by_task = dict(zip(task_ids, yearly_sharpes, strict=True)) if yearly_sharpes else {}
         with open_database(self.database_path) as connection:
             links = list_automated_run_backtests(connection, run.run_id)
             for index, link in enumerate(links):
@@ -1889,10 +1933,13 @@ class SubmissionQueueRunnerTests(unittest.TestCase):
                     ),
                     observed_at="2026-09-04T00:04:00+00:00",
                 )
+                annual = yearly_by_task.get(link.task_id, (sharpe,))
                 record_backtest_yearly_stats(
                     connection,
                     link.task_id,
-                    (self._yearly_stat(sharpe),) if include_yearly_stats else (),
+                    tuple(replace(self._yearly_stat(value), year=year)
+                          for year, value in enumerate(annual, start=2026 - len(annual)))
+                    if include_yearly_stats else (),
                     observed_at="2026-09-04T00:05:00+00:00",
                 )
                 save_submission_check(connection, SubmissionCheckRecord(

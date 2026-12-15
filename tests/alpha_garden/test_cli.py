@@ -118,17 +118,13 @@ class CommandLineTests(unittest.TestCase):
                 self.assertEqual(connection.execute("SELECT COUNT(*) FROM platform_pnl_series").fetchone()[0], 0)
                 self.assertEqual(connection.execute("SELECT COUNT(*) FROM backtest_tasks").fetchone()[0], 2)
 
-    def test_sc_mode_has_six_trial_limit_and_rejects_expanded_or_submission_modes(self):
-        with patch("alpha_garden.cli.launch_automated_run", return_value=self._completion(status="completed")) as launch, redirect_stdout(io.StringIO()):
-            self.assertEqual(run(["run", "3", "--sc-parent", "parent-1"]), 0)
-            limits = launch.call_args.kwargs["limits"]
-            self.assertEqual((limits.backtest_count, limits.max_cycles, limits.max_backtests), (2,3,6))
-            self.assertEqual(limits.self_correlation_parent_task_id, "parent-1")
-            self.assertFalse(limits.automatic_submissions_enabled)
-        for extra in (["--auto-submit"], ["-opt"], []):
-            args = ["run", *([] if not extra else ["3"]), "--sc-parent", "parent-1", *extra]
+    def test_removed_sc_commands_cannot_launch_an_ordinary_run(self):
+        for args in (["sc-plan", "parent"], ["run", "3", "--sc-parent", "parent"],
+                     ["run", "3", "--sc-plan-key", "a" * 64]):
             with self.subTest(args=args), patch("alpha_garden.cli.launch_automated_run") as launch, redirect_stderr(io.StringIO()):
-                self.assertEqual(run(args), 1)
+                with self.assertRaises(SystemExit) as rejected:
+                    run(args)
+                self.assertEqual(rejected.exception.code, 2)
                 launch.assert_not_called()
 
     def test_sync_throttle_reports_retry_after_without_continuing(self):
@@ -730,7 +726,6 @@ class CommandLineTests(unittest.TestCase):
                 max_in_flight_backtests=3,
                 automatic_submissions_enabled=False,
                 optimization_only=False,
-                self_correlation_plan_json=None,
             ),
             step_count=5,
             platform_request_count=4,

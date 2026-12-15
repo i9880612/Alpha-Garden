@@ -11,7 +11,7 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from generation.polishing import SINGLE_WINDOW_MUTATION
-from generation.internal_edits import INTERNAL_EDIT_FAMILIES
+from generation.internal_edits import INTERNAL_EDIT_FAMILIES, INTERNAL_FIELD_REPLACEMENT
 from generation.self_correlation import (
     SELF_CORRELATION_RESEARCH_FAMILIES,
     SELF_CORRELATION_FIELD_REPLACEMENT, SELF_CORRELATION_REPAIR_FAMILIES,
@@ -19,18 +19,10 @@ from generation.self_correlation import (
     SELF_CORRELATION_HALF_FAMILIES,
 )
 from generation.transformations import (
+    GROUP_RELATIVE_REFRAME,
     STRUCTURAL_TRANSFORMATION_FAMILIES,
     TEMPORAL_CHANGE_REFRAME,
-)
-from learning.action_effects import (
-    ACTION_STATE_DEPRIORITIZED,
-    ACTION_STATE_INSUFFICIENT,
-    ACTION_STATE_PREFERRED,
-    ACTION_STRATEGY_EXPLOITATION,
-    ACTION_STRATEGY_EXPLORATION,
-    ActionEvidence,
-    ActionStrategy,
-    ActionStrategySet,
+    TEMPORAL_PERSISTENCE_REFRAME,
 )
 from learning.optimization_targets import (
     OptimizationActionEvidence,
@@ -72,21 +64,20 @@ class BacktestSourceAllocationTests(unittest.TestCase):
         self.assertEqual(sum(item.root_task_id == "root-a" for item in result.signal_improvements), 1)
         self.assertEqual(sum(item.root_task_id == "root-b" for item in result.signal_improvements), 2)
 
-    def test_quality_preferred_action_is_used_without_removing_exploration(self):
+    def test_quality_slots_prioritize_planned_combos_and_reserve_exploration(self):
+        from generation.internal_edits import INTERNAL_LAYER_REMOVAL
+        from generation.combo_enhancement import COMBO_ENHANCEMENT
         from dataclasses import replace
         from learning.quality import QUALITY_IMPROVEMENT
-        families = QUALIFIED_EVOLUTION_FAMILIES[:2]
         source = replace(self._source("root", "parent", 6, stage=QUALIFIED_EVOLUTION_STAGE,
-            families=QUALIFIED_EVOLUTION_FAMILIES, family_counts={families[0]: 3, families[1]: 3}),
+            families=QUALIFIED_EVOLUTION_FAMILIES, family_counts={COMBO_ENHANCEMENT: 3, INTERNAL_LAYER_REMOVAL: 3}),
             quality_budget_key=("root", "settings-own"), quality_remaining=80)
-        strategy = replace(self._action_strategy("parent", QUALITY_IMPROVEMENT, preferred=(families[1],),
-            action_states={families[1]: ACTION_STATE_PREFERRED}), defect_checks=())
         target = replace(self._target(None), objective=QUALITY_IMPROVEMENT)
         result = self._allocate(requested_count=3, minimum_exploration_count=1, sources=(source,),
             settings=(self._settings("parent", risk=None),), targets=(self._branch_targets("parent", (target,)),),
-            action_strategies=(strategy,))
+        )
         self.assertEqual(result.exploration_count, 1)
-        self.assertEqual({item.candidate_family for item in result.signal_improvements}, set(families))
+        self.assertEqual([item.candidate_family for item in result.signal_improvements], [COMBO_ENHANCEMENT] * 2)
 
     def test_submitted_self_reference_without_sc_uses_only_ordinary_slots(self):
         source = self._source("root", "parent", 3, is_submitted=True, self_correlation=None,
@@ -184,20 +175,17 @@ class BacktestSourceAllocationTests(unittest.TestCase):
         self.assertEqual(len(result.signal_improvements), 1)
         self.assertEqual(result.exploration_count, 3)
 
-    def test_after_initial_sc_trials_supported_direction_receives_the_exploitation_slot(self):
-        preferred = SELF_CORRELATION_RESEARCH_FAMILIES[-1]
+    def test_after_initial_sc_trials_rotate_across_families_within_the_reserve(self):
         source = self._source("root", "parent", 9, self_correlation=0.9,
             stage=QUALIFIED_EVOLUTION_STAGE, families=QUALIFIED_EVOLUTION_FAMILIES,
             family_counts=dict.fromkeys(SELF_CORRELATION_RESEARCH_FAMILIES, 3),
             attempted_by_family=dict.fromkeys(SELF_CORRELATION_RESEARCH_FAMILIES, 2), remaining_attempts=14)
-        strategy = self._action_strategy("parent", "SELF_CORRELATION", preferred=(preferred,),
-            action_states={family: ACTION_STATE_PREFERRED if family == preferred else ACTION_STATE_INSUFFICIENT
-                           for family in SELF_CORRELATION_RESEARCH_FAMILIES})
         result = self._allocate(requested_count=4, minimum_exploration_count=2,
             sources=(source,), settings=(self._settings("parent", risk=None),),
             targets=(self._branch_targets("parent", (self._target("SELF_CORRELATION"),)),),
-            action_strategies=(strategy,))
-        self.assertEqual(result.signal_improvements[0].candidate_family, preferred)
+        )
+        self.assertEqual(result.exploration_count, 2)
+        self.assertEqual(len({item.candidate_family for item in result.signal_improvements}), 2)
         self.assertEqual(len(result.signal_improvements), 2)
 
     def test_initial_trials_cannot_expand_or_enable_sc_budget(self):
@@ -284,10 +272,13 @@ class BacktestSourceAllocationTests(unittest.TestCase):
 
     def test_family_cap_spreads_tries_and_hands_leftovers_to_exploration(self):
         from selection.allocations import MAX_FAMILY_ATTEMPTS_PER_PARENT_PER_CYCLE as cap
-        families = STRUCTURAL_TRANSFORMATION_FAMILIES[:2]
-        sources = tuple(self._source(f"root-{i}", f"root-{i}", 20, families=families,
-                                     family_counts={families[0]: 15, families[1]: 5})
-                        for i in range(2))
+        sources = (
+            self._source("slow", "slow", 20, family_counts={
+                TEMPORAL_CHANGE_REFRAME: 12, GROUP_RELATIVE_REFRAME: 8}),
+            self._source("fast", "fast", 20,
+                families=(TEMPORAL_PERSISTENCE_REFRAME, INTERNAL_FIELD_REPLACEMENT),
+                family_counts={TEMPORAL_PERSISTENCE_REFRAME: 12, INTERNAL_FIELD_REPLACEMENT: 8}),
+        )
         kwargs = dict(requested_count=100, minimum_exploration_count=20, sources=sources,
                       settings=tuple(self._settings(s.branch_task_id, risk=None) for s in sources),
                       targets=tuple(self._branch_targets(s.branch_task_id, (self._target("LOW_FITNESS"),))
@@ -298,14 +289,18 @@ class BacktestSourceAllocationTests(unittest.TestCase):
             requested_count=100, minimum_exploration_count=20, improvement_sources=sources,
             settings_evidence=ParentSettingsEvidenceSet(records=kwargs["settings"]),
             optimization_targets=ParentOptimizationTargetSet(records=kwargs["targets"]),
-            action_strategies=ActionStrategySet(records=(), observations=()),
             account_scope="group-account", rotation_key="run-a:1",
             self_correlation_percent=30, direction_validation_percent=3,
             max_family_attempts_per_parent=cap,
         )
         counts = Counter((x.parent_task_id, x.candidate_family) for x in capped.signal_improvements)
-        self.assertEqual(set(counts.values()), {cap})
-        self.assertEqual(capped.improvement_count, 2 * len(families) * cap)
+        self.assertEqual(counts, {
+            ("slow", TEMPORAL_CHANGE_REFRAME): 3,
+            ("slow", GROUP_RELATIVE_REFRAME): 1,
+            ("fast", TEMPORAL_PERSISTENCE_REFRAME): 2,
+            ("fast", INTERNAL_FIELD_REPLACEMENT): 3,
+        })
+        self.assertEqual(capped.improvement_count, 9)
         self.assertEqual(capped.exploration_count, 100 - capped.improvement_count)
 
     def test_hundred_slots_keep_sc_and_direction_caps_and_fill_shortfalls(self):
@@ -351,35 +346,6 @@ class BacktestSourceAllocationTests(unittest.TestCase):
         self.assertEqual(Counter(a.parent_task_id for a in actions if a.parent_task_id != "ordinary"),
                          {f"parent-{i}": 1 for i in range(len(families))})
         self.assertEqual((result.exploration_count, result.direction_validation_count, len(actions)), (10, 1, 9))
-
-    def test_sc_target_uses_learned_actions_without_expanding_parent_or_batch_budget(self):
-        good, bad = SELF_CORRELATION_INTERNAL_FAMILIES
-        result = self._allocate(requested_count=4, minimum_exploration_count=2,
-            sources=(self._source("root", "parent", 4, self_correlation=.90, stage=QUALIFIED_EVOLUTION_STAGE,
-                families=QUALIFIED_EVOLUTION_FAMILIES, family_counts={good: 2, bad: 2},
-                attempted_by_family={good: 10, bad: 0}),),
-            settings=(self._settings("parent", risk=None),),
-            targets=(self._branch_targets("parent", (self._target("SELF_CORRELATION"),)),),
-            action_strategies=(self._action_strategy("parent", "SELF_CORRELATION", preferred=(good,),
-                deprioritized=(bad,), action_states={good: ACTION_STATE_PREFERRED, bad: ACTION_STATE_DEPRIORITIZED}),))
-        self.assertEqual([item.candidate_family for item in result.signal_improvements], [good, good])
-        self.assertEqual(result.exploration_count, 2)
-        self.assertTrue(all(item.target.check_name == "SELF_CORRELATION" for item in result.signal_improvements))
-
-    def test_supported_sc_success_rate_orders_the_exploitation_slot(self):
-        good, weaker = SELF_CORRELATION_INTERNAL_FAMILIES
-        strategy = self._action_strategy("parent", "SELF_CORRELATION", preferred=(good, weaker),
-            action_states={good: ACTION_STATE_PREFERRED, weaker: ACTION_STATE_PREFERRED})
-        strategy = replace(strategy, actions=tuple(replace(item, resolved_count=20,
-            safe_progress_count=18 if item.action == good else 12) for item in strategy.actions))
-        result = self._allocate(requested_count=3, minimum_exploration_count=2,
-            sources=(self._source("root", "parent", 2, self_correlation=.90, stage=QUALIFIED_EVOLUTION_STAGE,
-                families=QUALIFIED_EVOLUTION_FAMILIES, family_counts={good: 1, weaker: 1},
-                attempted_by_family={good: 20, weaker: 0}),),
-            settings=(self._settings("parent", risk=None),),
-            targets=(self._branch_targets("parent", (self._target("SELF_CORRELATION"),)),),
-            action_strategies=(strategy,))
-        self.assertEqual([item.candidate_family for item in result.signal_improvements], [good])
 
     def test_sc_actions_explore_less_tried_allowed_family_first(self):
         source = self._source("root", "parent", 20, stage=QUALIFIED_EVOLUTION_STAGE,
@@ -738,22 +704,8 @@ class BacktestSourceAllocationTests(unittest.TestCase):
         )
 
     def test_transformations_with_less_evidence_are_attempted_first(self) -> None:
-        frequent = OptimizationActionEvidence(
-            action=STRUCTURAL_TRANSFORMATION_FAMILIES[0],
-            comparable_count=101,
-            repaired_count=1,
-            safe_repaired_count=1,
-            remaining_failed_count=100,
-            unresolved_count=0,
-        )
-        observed = OptimizationActionEvidence(
-            action=STRUCTURAL_TRANSFORMATION_FAMILIES[1],
-            comparable_count=1,
-            repaired_count=0,
-            safe_repaired_count=0,
-            remaining_failed_count=1,
-            unresolved_count=0,
-        )
+        frequent = OptimizationActionEvidence(STRUCTURAL_TRANSFORMATION_FAMILIES[0], comparable_count=101)
+        observed = OptimizationActionEvidence(STRUCTURAL_TRANSFORMATION_FAMILIES[1], comparable_count=1)
         allocation = self._allocate(
             requested_count=2,
             minimum_exploration_count=1,
@@ -784,109 +736,6 @@ class BacktestSourceAllocationTests(unittest.TestCase):
         self.assertIn(
             allocation.signal_improvements[0].candidate_family,
             STRUCTURAL_TRANSFORMATION_FAMILIES[2:],
-        )
-
-    def test_preferred_action_gets_only_one_exploitation_slot_per_context(
-        self,
-    ) -> None:
-        preferred, neutral = STRUCTURAL_TRANSFORMATION_FAMILIES[:2]
-        frequent = OptimizationActionEvidence(
-            action=preferred,
-            comparable_count=100,
-            repaired_count=80,
-            safe_repaired_count=80,
-            remaining_failed_count=20,
-            unresolved_count=0,
-        )
-        allocation = self._allocate(
-            requested_count=4,
-            minimum_exploration_count=1,
-            sources=(
-                self._source(
-                    "root-a",
-                    "branch-a",
-                    3,
-                    families=(preferred, neutral),
-                    family_counts={preferred: 2, neutral: 1},
-                ),
-            ),
-            settings=(self._settings("branch-a", risk=None),),
-            targets=(
-                self._branch_targets(
-                    "branch-a",
-                    (self._target("LOW_FITNESS", actions=(frequent,)),),
-                ),
-            ),
-            action_strategies=(
-                self._action_strategy(
-                    "branch-a",
-                    "LOW_FITNESS",
-                    preferred=(preferred,),
-                    action_states={
-                        preferred: ACTION_STATE_PREFERRED,
-                        neutral: ACTION_STATE_INSUFFICIENT,
-                    },
-                ),
-            ),
-        )
-
-        self.assertEqual(
-            tuple(item.candidate_family for item in allocation.signal_improvements),
-            (preferred, neutral, preferred),
-        )
-
-    def test_deprioritized_action_remains_available_for_capacity_recovery(
-        self,
-    ) -> None:
-        deprioritized, neutral = STRUCTURAL_TRANSFORMATION_FAMILIES[:2]
-        frequent_neutral = OptimizationActionEvidence(
-            action=neutral,
-            comparable_count=100,
-            repaired_count=0,
-            safe_repaired_count=0,
-            remaining_failed_count=100,
-            unresolved_count=0,
-        )
-        allocation = self._allocate(
-            requested_count=3,
-            minimum_exploration_count=1,
-            sources=(
-                self._source(
-                    "root-a",
-                    "branch-a",
-                    2,
-                    families=(deprioritized, neutral),
-                    family_counts={deprioritized: 1, neutral: 1},
-                ),
-            ),
-            settings=(self._settings("branch-a", risk=None),),
-            targets=(
-                self._branch_targets(
-                    "branch-a",
-                    (
-                        self._target(
-                            "LOW_FITNESS",
-                            actions=(frequent_neutral,),
-                        ),
-                    ),
-                ),
-            ),
-            action_strategies=(
-                self._action_strategy(
-                    "branch-a",
-                    "LOW_FITNESS",
-                    deprioritized=(deprioritized,),
-                    action_states={
-                        deprioritized: ACTION_STATE_DEPRIORITIZED,
-                        neutral: ACTION_STATE_INSUFFICIENT,
-                    },
-                ),
-            ),
-        )
-
-        self.assertEqual(
-            tuple(item.candidate_family for item in allocation.signal_improvements),
-            (neutral, deprioritized),
         )
 
     def test_sc_risk_orders_branches_inside_one_root_without_removing_them(
@@ -1601,7 +1450,6 @@ class BacktestSourceAllocationTests(unittest.TestCase):
         sources: tuple[SignalImprovementSource, ...],
         settings: tuple[ParentSettingsEvidence, ...],
         targets: tuple[ParentOptimizationTargets, ...],
-        action_strategies: tuple[ActionStrategy, ...] = (),
         direction_validation_count: int = 0,
         self_correlation_percent: int = 30,
         direction_validation_percent: int = 3,
@@ -1612,10 +1460,6 @@ class BacktestSourceAllocationTests(unittest.TestCase):
             improvement_sources=sources,
             settings_evidence=ParentSettingsEvidenceSet(records=settings),
             optimization_targets=ParentOptimizationTargetSet(records=targets),
-            action_strategies=ActionStrategySet(
-                records=action_strategies,
-                observations=(),
-            ),
             account_scope="group-account",
             rotation_key="run-a:1",
             direction_validation_count=direction_validation_count,
@@ -1702,53 +1546,6 @@ class BacktestSourceAllocationTests(unittest.TestCase):
         )
 
     @staticmethod
-    def _action_strategy(
-        parent_task_id: str,
-        target_name: str,
-        *,
-        preferred: tuple[str, ...] = (),
-        deprioritized: tuple[str, ...] = (),
-        action_states: dict[str, str],
-    ) -> ActionStrategy:
-        return ActionStrategy(
-            parent_task_id=parent_task_id,
-            account_scope="group-account",
-            settings_key="settings-own",
-            defect_checks=(target_name,),
-            target_name=target_name,
-            mode=(
-                ACTION_STRATEGY_EXPLOITATION
-                if preferred
-                else ACTION_STRATEGY_EXPLORATION
-            ),
-            reason=(
-                "preferred_action_supported"
-                if preferred
-                else "no_preferred_action"
-            ),
-            preferred_actions=preferred,
-            deprioritized_actions=deprioritized,
-            actions=tuple(
-                ActionEvidence(
-                    action=action,
-                    state=state,
-                    resolved_count=10,
-                    safe_progress_count=(
-                        10 if state == ACTION_STATE_PREFERRED else 0
-                    ),
-                    no_progress_count=(
-                        10 if state == ACTION_STATE_DEPRIORITIZED else 0
-                    ),
-                    conflict_count=0,
-                    unresolved_count=0,
-                    root_lineage_count=5,
-                    run_count=1,
-                )
-                for action, state in sorted(action_states.items())
-            ),
-        )
-
-    @staticmethod
     def _settings(
         parent_task_id: str,
         *,
@@ -1784,8 +1581,8 @@ class PrescribedFamilyOrderTests(unittest.TestCase):
         for slot in range(30):
             order = _candidate_family_order(
                 None, families, attempted_by_family={}, rotation_key="run|1",
-                parent_task_id="parent", slot=slot, action_strategy=None,
-                use_preference=False, prescribed=(TEMPORAL_PERSISTENCE_REFRAME,),
+                parent_task_id="parent", slot=slot,
+                prescribed=(TEMPORAL_PERSISTENCE_REFRAME,),
             )
             self.assertEqual(set(order), set(families))
             if follows_prescription("run|1", "parent", slot):
@@ -1803,8 +1600,8 @@ class PrescribedFamilyOrderTests(unittest.TestCase):
         for slot in range(10):
             order = _candidate_family_order(
                 None, families, attempted_by_family={}, rotation_key="run|1",
-                parent_task_id="parent", slot=slot, action_strategy=None,
-                use_preference=False, prescribed=(TEMPORAL_PERSISTENCE_REFRAME,),
+                parent_task_id="parent", slot=slot,
+                prescribed=(TEMPORAL_PERSISTENCE_REFRAME,),
             )
             self.assertEqual(order[0], COMBO_ENHANCEMENT)
 
@@ -1816,14 +1613,13 @@ class QualifiedEvolutionFamilyTests(unittest.TestCase):
         from generation.combo_enhancement import COMBO_ENHANCEMENT
         from generation.internal_edits import INTERNAL_FIELD_REPLACEMENT
         from generation.transformations import STRUCTURAL_TRANSFORMATION_FAMILIES
-        from selection.allocations import QUALIFIED_QUALITY_FAMILIES, _QUALIFIED_SC_ONLY_FAMILIES
-        self.assertEqual(QUALIFIED_QUALITY_FAMILIES[0], COMBO_ENHANCEMENT)
+        from selection.allocations import allowed_quality_families
+        quality = allowed_quality_families("EXCELLENT")
+        self.assertEqual(quality[0], COMBO_ENHANCEMENT)
         from generation.internal_edits import INTERNAL_OPERATOR_REPLACEMENT
         for family in (*STRUCTURAL_TRANSFORMATION_FAMILIES, INTERNAL_FIELD_REPLACEMENT,
                        INTERNAL_OPERATOR_REPLACEMENT):
-            self.assertNotIn(family, QUALIFIED_QUALITY_FAMILIES)
-            # Kept only for self-correlation repair of a qualified parent.
-            self.assertIn(family, _QUALIFIED_SC_ONLY_FAMILIES)
+            self.assertNotIn(family, quality)
 
 
 if __name__ == "__main__":

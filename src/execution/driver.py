@@ -73,6 +73,8 @@ def advance_automated_run(
         raise AutomatedRunPaused()
     if run.status in {"completed", "failed"}:
         return _result(run, action="run_stopped")
+    if run.has_archived_sc_plan:
+        raise ValueError("automated_run_archived_plan")
     if run.status == "created":
         started = start_automated_run(
             database_path,
@@ -105,7 +107,7 @@ def advance_automated_run(
         if run.optimization_only:
             with open_database(database_path) as connection:
                 research_task_ids = tuple(link.task_id for link in list_automated_run_backtests(connection, run.run_id))
-        old_check = None if run.self_correlation_plan_json is not None else advance_stopped_run_check(
+        old_check = advance_stopped_run_check(
             database_path, client, account_scope=run.account_scope, observed_at=observed_at,
         )
         if old_check is not None:
@@ -116,7 +118,7 @@ def advance_automated_run(
                 retry_after_seconds=old_check.retry_after_seconds,
             )
         try:
-            seed_delay = None if run.self_correlation_plan_json is not None else capture_next_seed_series(
+            seed_delay = capture_next_seed_series(
                 database_path, client, account_scope=run.account_scope, observed_at=observed_at,
                 admit_seeds=not run.optimization_only,
                 research_task_ids=research_task_ids,
@@ -126,7 +128,7 @@ def advance_automated_run(
                     run = clear_automated_request_failures(database_path, run.run_id)
                 return _result(run, action="seed_evidence_captured", cycle_number=cycle_number,
                                platform_request_performed=True, retry_after_seconds=seed_delay)
-            delay = None if run.optimization_only or run.self_correlation_plan_json is not None else capture_next_recovery_series(
+            delay = None if run.optimization_only else capture_next_recovery_series(
                 database_path,
                 client,
                 account_scope=run.account_scope,
@@ -324,7 +326,7 @@ def _finish_backtest_advance(database_path, client, run, backtest, observed_at):
             if response is not None:
                 return response
             assert formal_submission is not None
-        phase(cycle_number, 5, "结算与学习反馈中...")
+        phase(cycle_number, 5, "正在结算本轮结果...")
         settlement = settle_automated_cycle(
             database_path,
             run.run_id,

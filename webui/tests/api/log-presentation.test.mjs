@@ -42,6 +42,8 @@ test("live progress translates counters and pending outcomes accurately", () => 
 test("stages, retry limits and correlation collection retain their numbers and tone", () => {
   for (const [raw, english, tone] of [
     ["阶段[0] 平台认证中...", "Phase[0] Authenticating with the platform...", "info"],
+    ["阶段[5] 正在结算本轮结果...", "Phase[5] Settling cycle results...", "info"],
+    ["第 2 轮 阶段[5] 本轮结算完成", "Cycle 2 Phase[5] Cycle settlement completed", "info"],
     ["第 2 轮 阶段[2] 筛选完成，已冻结本轮 16 条回测任务", "Cycle 2 Phase[2] Selection completed: finalized 16 backtest tasks for this cycle", "info"],
     ["请求暂未成功（worldquant_poll_request_failed:TimeoutError），1.5 秒后重试", "Request unsuccessful (worldquant_poll_request_failed:TimeoutError); retrying in 1.5 seconds", "warning"],
     ["发送回测遇到429限流，冷却30秒；重试2/3，继续收取在途结果", "Backtest request rate limited (429); cooling down for 30 seconds; retry 2/3; continuing to collect in-flight results", "warning"],

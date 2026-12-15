@@ -324,7 +324,7 @@ class SignalFrontierTests(unittest.TestCase):
         self.assertEqual(built.active_branch_task_ids, ("qualified",))
         self.assertTrue(built.records[0].qualified_evolution_active)
 
-    def test_higher_qualified_child_promotes_and_resets_stagnation(self) -> None:
+    def test_higher_fitness_promotes_even_with_lower_sharpe_and_keeps_own_budget(self) -> None:
         root = self._record("root", sharpe=1.0, fitness=0.7)
         qualified = self._record(
             "qualified",
@@ -340,8 +340,8 @@ class SignalFrontierTests(unittest.TestCase):
         )
         improved = self._record(
             "improved",
-            sharpe=3.0,
-            fitness=1.0,
+            sharpe=1.25,
+            fitness=1.2,
             finished_at="2026-08-31T00:03:00+00:00",
             passed_checks=qualified.passed_checks,
             failed_checks=(),
@@ -369,7 +369,7 @@ class SignalFrontierTests(unittest.TestCase):
             20,
         )
 
-    def test_equal_sharpe_child_does_not_replace_qualified_parent(self) -> None:
+    def test_higher_sharpe_with_lower_fitness_does_not_replace_qualified_parent(self) -> None:
         root = self._record(
             "root",
             sharpe=1.3,
@@ -382,20 +382,20 @@ class SignalFrontierTests(unittest.TestCase):
             ),
             failed_checks=(),
         )
-        equal = self._record(
-            "equal",
-            sharpe=1.3,
-            fitness=1.3,
+        sharper = self._record(
+            "sharper",
+            sharpe=3.0,
+            fitness=1.0,
             finished_at="2026-08-31T00:03:00+00:00",
             passed_checks=root.passed_checks,
             failed_checks=(),
         )
 
         built = build_signal_frontiers(
-            LearningEvidenceSet(records=(root, equal), settings=()),
-            (self._mutation("root", "equal"),),
+            LearningEvidenceSet(records=(root, sharper), settings=()),
+            (self._mutation("root", "sharper"),),
             ("root",),
-            ("equal",),
+            ("sharper",),
         )
 
         self.assertEqual(built.active_branch_task_ids, ("root",))

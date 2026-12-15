@@ -10,10 +10,8 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from submission.formal import (
-    FormalSubmissionCandidate,
     assess_formal_check_payload,
     confirm_formal_submission,
-    select_next_family_candidate,
 )
 
 
@@ -101,33 +99,6 @@ class FormalSubmissionDecisionTests(unittest.TestCase):
         self.assertEqual(pending.state, "pending")
         self.assertEqual(pending.unresolved_checks, ("NEW_PLATFORM_GATE",))
 
-    def test_selects_lowest_sharpe_inside_highest_potential_family(self) -> None:
-        candidates = (
-            self._candidate("a-low", "family-a", 1.4, 1.8),
-            self._candidate("a-high", "family-a", 2.1, 1.0),
-            self._candidate("b", "family-b", 2.0, 2.0),
-        )
-
-        selected = select_next_family_candidate(candidates)
-
-        self.assertIsNotNone(selected)
-        assert selected is not None
-        self.assertEqual(selected.task_id, "a-low")
-
-    def test_family_priority_uses_its_highest_sharpe_candidate(self) -> None:
-        candidates = (
-            self._candidate("a-low", "family-a", 1.2, 1.0),
-            self._candidate("a-high", "family-a", 2.2, 1.0),
-            self._candidate("b-low", "family-b", 1.5, 2.0),
-            self._candidate("b-high", "family-b", 2.0, 2.0),
-        )
-
-        selected = select_next_family_candidate(candidates)
-
-        self.assertIsNotNone(selected)
-        assert selected is not None
-        self.assertEqual(selected.task_id, "a-low")
-
     def test_confirmation_rejects_unsubmitted_or_mismatched_formula(self) -> None:
         unsubmitted = {
             "id": "alpha-1",
@@ -158,25 +129,6 @@ class FormalSubmissionDecisionTests(unittest.TestCase):
                 expected_normalized_formula="rank(close)",
                 normalize_formula=lambda value: value.replace(" ", "").lower(),
             )
-
-    @staticmethod
-    def _candidate(
-        task_id: str,
-        family_root_task_id: str,
-        sharpe: float,
-        fitness: float,
-    ) -> FormalSubmissionCandidate:
-        return FormalSubmissionCandidate(
-            task_id=task_id,
-            cycle_number=1,
-            family_root_task_id=family_root_task_id,
-            platform_alpha_id=f"alpha-{task_id}",
-            formula="rank(close)",
-            normalized_formula="rank(close)",
-            sharpe=sharpe,
-            fitness=fitness,
-            finished_at="2026-09-04T01:00:00+00:00",
-        )
 
 
 if __name__ == "__main__":

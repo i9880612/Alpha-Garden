@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import math
-from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Iterable
@@ -23,28 +22,11 @@ ACTION_EFFECT_NO_PROGRESS = "no_progress"
 ACTION_EFFECT_CONFLICT = "conflict"
 ACTION_EFFECT_UNRESOLVED = "unresolved"
 
-ACTION_STATE_INSUFFICIENT = "insufficient"
-ACTION_STATE_PREFERRED = "preferred"
-ACTION_STATE_DEPRIORITIZED = "deprioritized"
-ACTION_STATE_MIXED = "mixed"
-
-ACTION_STRATEGY_EXPLORATION = "exploration"
-ACTION_STRATEGY_EXPLOITATION = "exploitation"
-
-MIN_RESOLVED_ACTION_EFFECTS = 10
-MIN_ACTION_ROOT_LINEAGES = 5
-
 _SELF_CORRELATION = "SELF_CORRELATION"
 _METRIC_DELTA_BY_TARGET = {
     "LOW_FITNESS": "fitness_delta",
     "LOW_SHARPE": "sharpe_delta",
 }
-
-
-@dataclass(frozen=True, slots=True)
-class TaskRunEvidence:
-    task_id: str
-    run_id: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,94 +36,33 @@ class ExplicitSelfCorrelationEvidence:
     formal_check_state: str
     observed_at: str
     other_checks_passed: bool | None = None
-    blocker_count: int | None = None
-    sharpe_gap: float | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ActionRequest:
-    parent_task_id: str
-    target_name: str
-    candidate_actions: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
 class ActionEffectObservation:
     child_task_id: str
-    parent_task_id: str
-    root_task_id: str
-    run_id: str
-    account_scope: str
-    settings_key: str
-    defect_checks: tuple[str, ...]
     target_name: str
-    action: str
     outcome: str
-    sc_passed: bool | None = None
-    other_checks_passed: bool | None = None
-    blocker_count_delta: int | None = None
-    sharpe_gap_delta: float | None = None
-    fitness_delta: float | None = None
-    turnover_delta: float | None = None
-    sharpe_delta: float | None = None
-    parent_grade: str | None = None
-    child_grade: str | None = None
+    parent_grade: str | None
+    child_grade: str | None
 
 
-@dataclass(frozen=True, slots=True)
-class ActionEvidence:
-    action: str
-    state: str
-    resolved_count: int
-    safe_progress_count: int
-    no_progress_count: int
-    conflict_count: int
-    unresolved_count: int
-    root_lineage_count: int
-    run_count: int
-
-
-@dataclass(frozen=True, slots=True)
-class ActionStrategy:
-    parent_task_id: str
-    account_scope: str
-    settings_key: str
-    defect_checks: tuple[str, ...]
-    target_name: str
-    mode: str
-    reason: str
-    preferred_actions: tuple[str, ...]
-    deprioritized_actions: tuple[str, ...]
-    actions: tuple[ActionEvidence, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class ActionStrategySet:
-    records: tuple[ActionStrategy, ...]
-    observations: tuple[ActionEffectObservation, ...]
-
-
-def build_action_strategies(
+def build_action_observations(
     evidence: LearningEvidenceSet,
     mutation_evidence: MutationLearningEvidenceSet,
-    requests: Iterable[ActionRequest],
     *,
     seed_root_task_ids: Iterable[str],
-    task_runs: Iterable[TaskRunEvidence],
+    run_task_ids: frozenset[str],
     explicit_self_correlations: Iterable[ExplicitSelfCorrelationEvidence],
-    sc_observation_start: datetime | None = None,
-    quality_observation_start: datetime | None = None,
-) -> ActionStrategySet:
+) -> tuple[ActionEffectObservation, ...]:
+    """Measure this run's progress against its parents for the research report."""
     if not isinstance(evidence, LearningEvidenceSet):
         raise ValueError("action_effect_learning_evidence_invalid")
     if not isinstance(mutation_evidence, MutationLearningEvidenceSet):
         raise ValueError("action_effect_mutation_evidence_invalid")
 
-    requested = tuple(requests)
     roots = _validated_roots(seed_root_task_ids)
-    runs_by_task = _task_runs_by_task(task_runs)
     explicit_sc_by_task = _self_correlations_by_task(explicit_self_correlations)
-    _validate_requests(requested)
 
     records_by_task = {record.task_id: record for record in evidence.records}
     if len(records_by_task) != len(evidence.records):
@@ -153,111 +74,9 @@ def build_action_strategies(
     if len(parent_by_child) != len(mutation_evidence.records):
         raise ValueError("action_effect_mutation_child_duplicated")
 
-    observations = _build_observations(
-        records_by_task,
-        mutation_evidence.records,
-        roots=roots,
-        parent_by_child=parent_by_child,
-        runs_by_task=runs_by_task,
-        explicit_sc_by_task=explicit_sc_by_task,
-        sc_observation_start=sc_observation_start,
-        quality_observation_start=quality_observation_start,
-    )
-    observations_by_group: defaultdict[
-        tuple[str, str, tuple[str, ...], str, str],
-        list[ActionEffectObservation],
-    ] = defaultdict(list)
-    for observation in observations:
-        observations_by_group[
-            (
-                observation.account_scope,
-                observation.settings_key,
-                observation.defect_checks,
-                observation.target_name,
-                observation.action,
-            )
-        ].append(observation)
-
-    strategies: list[ActionStrategy] = []
-    for request in sorted(
-        requested,
-        key=lambda item: (item.parent_task_id, item.target_name),
-    ):
-        parent = records_by_task.get(request.parent_task_id)
-        if parent is None:
-            raise ValueError("action_effect_parent_result_missing")
-        defect_checks = _eligible_defect_checks(parent, explicit_sc_by_task.get(parent.task_id))
-        if request.target_name == QUALITY_IMPROVEMENT and quality_parent_eligible(parent, explicit_sc_by_task.get(parent.task_id)):
-            defect_checks = ()
-        elif defect_checks is None or request.target_name not in defect_checks:
-            raise ValueError("action_effect_parent_target_invalid")
-
-        actions = tuple(
-            _summarize_action(
-                action,
-                observations_by_group.get(
-                    (
-                        parent.account_scope,
-                        parent.settings_key,
-                        defect_checks,
-                        request.target_name,
-                        action,
-                    ),
-                    (),
-                ),
-            )
-            for action in sorted(request.candidate_actions)
-        )
-        preferred = tuple(
-            action.action
-            for action in actions
-            if action.state == ACTION_STATE_PREFERRED
-        )
-        deprioritized = tuple(
-            action.action
-            for action in actions
-            if action.state == ACTION_STATE_DEPRIORITIZED
-        )
-        mode = (
-            ACTION_STRATEGY_EXPLOITATION
-            if preferred
-            else ACTION_STRATEGY_EXPLORATION
-        )
-        strategies.append(
-            ActionStrategy(
-                parent_task_id=parent.task_id,
-                account_scope=parent.account_scope,
-                settings_key=parent.settings_key,
-                defect_checks=defect_checks,
-                target_name=request.target_name,
-                mode=mode,
-                reason=_strategy_reason(actions, preferred),
-                preferred_actions=preferred,
-                deprioritized_actions=deprioritized,
-                actions=actions,
-            )
-        )
-
-    return ActionStrategySet(
-        records=tuple(strategies),
-        observations=observations,
-    )
-
-
-def _build_observations(
-    records_by_task: dict[str, LearningEvidenceRecord],
-    mutation_records: tuple[MutationLearningEvidenceRecord, ...],
-    *,
-    roots: frozenset[str],
-    parent_by_child: dict[str, str],
-    runs_by_task: dict[str, str],
-    explicit_sc_by_task: dict[str, ExplicitSelfCorrelationEvidence],
-    sc_observation_start: datetime | None,
-    quality_observation_start: datetime | None,
-) -> tuple[ActionEffectObservation, ...]:
     built: list[ActionEffectObservation] = []
-    for mutation in mutation_records:
-        if not mutation.comparison_available:
+    for mutation in mutation_evidence.records:
+        if mutation.child_task_id not in run_task_ids or not mutation.comparison_available:
             continue
         parent = records_by_task.get(mutation.parent_task_id)
         child = records_by_task.get(mutation.child_task_id)
@@ -268,69 +87,28 @@ def _build_observations(
             parent_by_child=parent_by_child,
             roots=roots,
         )
-        run_id = runs_by_task.get(child.task_id)
+        if root_task_id is None:
+            continue
         parent_sc = explicit_sc_by_task.get(parent.task_id)
         child_sc = explicit_sc_by_task.get(child.task_id)
-        defect_checks = _eligible_defect_checks(parent, parent_sc)
-        target_names = defect_checks
-        if defect_checks is None and quality_parent_eligible(parent, parent_sc):
-            defect_checks, target_names = (), (QUALITY_IMPROVEMENT,)
-        if root_task_id is None or run_id is None or defect_checks is None:
-            continue
-        for target_name in target_names:
-            if (target_name == _SELF_CORRELATION and sc_observation_start is not None
-                    and datetime.fromisoformat(child.finished_at) < sc_observation_start):
+        targets = _eligible_defect_checks(parent, parent_sc)
+        if targets is None:
+            if not quality_parent_eligible(parent, parent_sc):
                 continue
-            if (target_name == QUALITY_IMPROVEMENT and quality_observation_start is not None
-                    and datetime.fromisoformat(child.finished_at) < quality_observation_start):
-                continue
+            targets = (QUALITY_IMPROVEMENT,)
+        for target in targets:
             built.append(
                 ActionEffectObservation(
                     child_task_id=child.task_id,
-                    parent_task_id=parent.task_id,
-                    root_task_id=root_task_id,
-                    run_id=run_id,
-                    account_scope=parent.account_scope,
-                    settings_key=parent.settings_key,
-                    defect_checks=defect_checks,
-                    target_name=target_name,
-                    action=mutation.action,
+                    target_name=target,
                     outcome=_classify_observation(
-                        parent,
-                        child,
-                        mutation,
-                        target_name=target_name,
-                        explicit_sc=explicit_sc_by_task.get(child.task_id),
+                        parent, child, mutation, target_name=target, explicit_sc=child_sc,
                     ),
-                    sc_passed=(child_sc.status == "PASS" if child_sc is not None
-                               and child_sc.status != "PENDING" else None),
-                    other_checks_passed=child_sc.other_checks_passed if child_sc is not None else None,
-                    blocker_count_delta=(child_sc.blocker_count - parent_sc.blocker_count
-                        if parent_sc is not None and child_sc is not None
-                        and parent_sc.blocker_count is not None and child_sc.blocker_count is not None else None),
-                    sharpe_gap_delta=(child_sc.sharpe_gap - parent_sc.sharpe_gap
-                        if parent_sc is not None and child_sc is not None
-                        and parent_sc.sharpe_gap is not None and child_sc.sharpe_gap is not None else None),
-                    fitness_delta=mutation.fitness_delta, turnover_delta=mutation.turnover_delta,
-                    sharpe_delta=mutation.sharpe_delta, parent_grade=parent.grade, child_grade=child.grade,
+                    parent_grade=parent.grade,
+                    child_grade=child.grade,
                 )
             )
-    return tuple(
-        sorted(
-            built,
-            key=lambda item: (
-                item.account_scope,
-                item.settings_key,
-                item.defect_checks,
-                item.target_name,
-                item.action,
-                item.run_id,
-                item.root_task_id,
-                item.parent_task_id,
-                item.child_task_id,
-            ),
-        )
-    )
+    return tuple(built)
 
 
 def _eligible_defect_checks(
@@ -532,85 +310,6 @@ def _failure_gap(
     )
 
 
-def _summarize_action(
-    action: str,
-    observations: Iterable[ActionEffectObservation],
-) -> ActionEvidence:
-    items = tuple(observations)
-    safe_count = sum(item.outcome == ACTION_EFFECT_SAFE_PROGRESS for item in items)
-    no_progress_count = sum(
-        item.outcome == ACTION_EFFECT_NO_PROGRESS for item in items
-    )
-    conflict_count = sum(item.outcome == ACTION_EFFECT_CONFLICT for item in items)
-    unresolved_count = sum(
-        item.outcome == ACTION_EFFECT_UNRESOLVED for item in items
-    )
-    resolved = tuple(
-        item for item in items if item.outcome != ACTION_EFFECT_UNRESOLVED
-    )
-    lineages: defaultdict[str, list[ActionEffectObservation]] = defaultdict(list)
-    for item in resolved:
-        lineages[item.root_task_id].append(item)
-    return ActionEvidence(
-        action=action,
-        state=_action_state(resolved, lineages=lineages),
-        resolved_count=len(resolved),
-        safe_progress_count=safe_count,
-        no_progress_count=no_progress_count,
-        conflict_count=conflict_count,
-        unresolved_count=unresolved_count,
-        root_lineage_count=len(lineages),
-        run_count=len({item.run_id for item in resolved}),
-    )
-
-
-def _action_state(
-    resolved: tuple[ActionEffectObservation, ...],
-    *,
-    lineages: dict[str, list[ActionEffectObservation]],
-) -> str:
-    if (
-        len(resolved) < MIN_RESOLVED_ACTION_EFFECTS
-        or len(lineages) < MIN_ACTION_ROOT_LINEAGES
-    ):
-        return ACTION_STATE_INSUFFICIENT
-
-    if all(
-        sum(item.outcome == ACTION_EFFECT_SAFE_PROGRESS for item in lineage_items)
-        > sum(
-            item.outcome in {ACTION_EFFECT_NO_PROGRESS, ACTION_EFFECT_CONFLICT}
-            for item in lineage_items
-        )
-        for lineage_items in lineages.values()
-    ):
-        return ACTION_STATE_PREFERRED
-    if all(
-        not any(
-            item.outcome == ACTION_EFFECT_SAFE_PROGRESS for item in lineage_items
-        )
-        and any(
-            item.outcome in {ACTION_EFFECT_NO_PROGRESS, ACTION_EFFECT_CONFLICT}
-            for item in lineage_items
-        )
-        for lineage_items in lineages.values()
-    ):
-        return ACTION_STATE_DEPRIORITIZED
-    return ACTION_STATE_MIXED
-
-
-def _strategy_reason(
-    actions: tuple[ActionEvidence, ...],
-    preferred_actions: tuple[str, ...],
-) -> str:
-    if preferred_actions:
-        return "preferred_action_supported"
-    if all(action.state == ACTION_STATE_INSUFFICIENT for action in actions):
-        return "insufficient_lineage_evidence"
-    if any(action.state == ACTION_STATE_MIXED for action in actions):
-        return "mixed_action_evidence"
-    return "no_preferred_action"
-
-
 def _lineage_root(
     task_id: str,
     *,
@@ -641,23 +340,6 @@ def _validated_roots(values: Iterable[str]) -> frozenset[str]:
     return frozenset(roots)
 
 
-def _task_runs_by_task(values: Iterable[TaskRunEvidence]) -> dict[str, str]:
-    built: dict[str, str] = {}
-    for value in values:
-        if (
-            not isinstance(value, TaskRunEvidence)
-            or not isinstance(value.task_id, str)
-            or not value.task_id.strip()
-            or not isinstance(value.run_id, str)
-            or not value.run_id.strip()
-        ):
-            raise ValueError("action_effect_task_run_invalid")
-        if value.task_id in built:
-            raise ValueError("action_effect_task_run_duplicated")
-        built[value.task_id] = value.run_id
-    return built
-
-
 def _self_correlations_by_task(
     values: Iterable[ExplicitSelfCorrelationEvidence],
 ) -> dict[str, ExplicitSelfCorrelationEvidence]:
@@ -677,29 +359,6 @@ def _self_correlations_by_task(
             raise ValueError("action_effect_self_correlation_duplicated")
         built[value.task_id] = value
     return built
-
-
-def _validate_requests(requests: tuple[ActionRequest, ...]) -> None:
-    identities: set[tuple[str, str]] = set()
-    for request in requests:
-        if (
-            not isinstance(request, ActionRequest)
-            or not isinstance(request.parent_task_id, str)
-            or not request.parent_task_id.strip()
-            or request.target_name not in (SIGNAL_TARGET_CHECKS | {_SELF_CORRELATION, QUALITY_IMPROVEMENT})
-            or not isinstance(request.candidate_actions, tuple)
-            or not request.candidate_actions
-            or any(
-                not isinstance(action, str) or not action.strip()
-                for action in request.candidate_actions
-            )
-            or len(set(request.candidate_actions)) != len(request.candidate_actions)
-        ):
-            raise ValueError("action_effect_request_invalid")
-        identity = (request.parent_task_id, request.target_name)
-        if identity in identities:
-            raise ValueError("action_effect_request_duplicated")
-        identities.add(identity)
 
 
 def _finite_number(value: object) -> bool:

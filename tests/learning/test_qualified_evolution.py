@@ -6,7 +6,8 @@ from dataclasses import replace
 
 from learning.qualified_evolution import assess_qualified_evolution
 from persistence.backtests import BacktestMutationRecord, BacktestResultRecord, BacktestSnapshot, BacktestTaskRecord
-from tests.learning.test_seed_correlation import series
+from tests.learning.test_seed_correlation import reference, series
+from tests.submission.test_opportunities import _is_years
 
 
 def checked(task_id, sharpe):
@@ -65,6 +66,35 @@ class QualifiedEvolutionTests(unittest.TestCase):
                 decisions = assess_qualified_evolution((parent, candidate), (mutation("parent", "child"),), frozenset())
                 self.assertTrue(all(not r.retired for r in decisions))
 
+    def test_distinct_descendant_must_strictly_improve_submission_quality(self):
+        parent, child = checked("parent", 1.5), checked("child", 1.5)
+        changes = (mutation("parent", "child"),)
+        for grade, fitness, sharpe, replaces in (
+            ("AVERAGE", 1.8, 2.0, False), ("EXCELLENT", 1.1, 1.4, True),
+            ("GOOD", 1.1, 2.0, False), ("GOOD", 1.3, 1.4, True),
+            ("GOOD", 1.2, 1.6, True), ("GOOD", 1.2, 1.5, False),
+        ):
+            candidate = replace(child, result=replace(child.result, grade=grade, fitness=fitness, sharpe=sharpe))
+            records = {r.task_id: r for r in assess_qualified_evolution((parent, candidate), changes, frozenset())}
+            self.assertEqual(records["parent"].retired, replaces, (grade, fitness, sharpe))
+            self.assertFalse(records["child"].retired)
+        fading = replace(child, result=replace(child.result, fitness=1.8),
+                         yearly_stats=_is_years("child", (3.0, 2.9, -0.1, 0.0)))
+        self.assertFalse(any(r.retired for r in assess_qualified_evolution((parent, fading), changes, frozenset())))
+
+    def test_only_a_confirmed_usable_child_can_replace_a_blocked_ancestor(self):
+        parent, child = checked("parent", 1.6), checked("child", 1.5)
+        changes = (mutation("parent", "child"),)
+        x, y = [math.sin(i) for i in range(300)], [math.cos(i) for i in range(300)]
+        for a, b, state, replaces in ((x, y, "passed", True), (y, x, "failed", False),
+                                      (y, x[:100], "pending", False), (x[:100], y, "passed", False)):
+            curves = (series("parent", a), series("child", b), series("ref", x))
+            records = {r.task_id: r for r in assess_qualified_evolution(
+                (parent, child), changes, frozenset({"child"}), curves, references=(reference("ref"),))}
+            self.assertEqual(records["child"].correlation_state, state)
+            self.assertEqual(records["parent"].retired, replaces)
+            self.assertEqual(records["parent"].remaining_attempts, 19)
+
     def test_invalid_ancestry_fails_instead_of_hanging(self):
         with self.assertRaisesRegex(ValueError, "qualified_evolution_cycle_detected"):
             assess_qualified_evolution((checked("parent", 1.5),),
@@ -119,12 +149,12 @@ class QualifiedEvolutionTests(unittest.TestCase):
             decisions = assess_qualified_evolution((first, candidate), lineage, frozenset(), curves)
             self.assertTrue(all(not decision.retired for decision in decisions))
 
-    def test_duplicate_representative_prefers_grade_then_sharpe_then_fitness(self):
+    def test_duplicate_representative_uses_submission_quality(self):
         first, second = checked("first", 1.5), checked("second", 1.5)
         changes = (mutation("root", "first"), mutation("root", "second"))
         curves = tuple(series(name, [math.sin(i) for i in range(300)]) for name in ("first", "second"))
         for result in (replace(second.result, grade="EXCELLENT", sharpe=1.4),
-                       replace(second.result, sharpe=1.6), replace(second.result, fitness=1.3)):
+                       replace(second.result, sharpe=1.6), replace(second.result, fitness=1.3, sharpe=1.4)):
             candidate = replace(second, result=result)
             decisions = {r.task_id: r for r in assess_qualified_evolution(
                 (first, candidate), changes, frozenset(), curves)}

@@ -5,7 +5,7 @@ import sqlite3
 from datetime import datetime
 from execution.progress import LOGGER_NAME
 from execution.self_correlation import load_self_correlation_references
-from execution.qualified_candidates import load_qualified_evolution
+from execution.qualified_candidates import load_frontier_priorities, load_qualified_evolution
 from generation.direction import DIRECTION_REVERSAL, reverse_direction_candidate
 from generation.parser import parse_formula
 from learning.direction import negative_direction_is_testable
@@ -19,6 +19,7 @@ from learning.frontiers import (
 )
 from learning.seeds import assess_signal_seed
 from learning.pnl import PnlCorrelations
+from learning.quality import quality_order_key
 from learning.seed_correlation import (
     assess_seed_correlation,
     assess_seed_redundancy,
@@ -185,17 +186,18 @@ def load_signal_frontiers(
         raise ValueError("signal_frontier_excluded_tasks_invalid")
     mutations = list_backtest_mutations(connection)
     roots = tuple(seed.root_task_id for seed in list_signal_seeds(connection))
-    decisions = load_qualified_evolution(
-        connection, excluded_task_ids=excluded_task_ids, mutations=mutations,
-    ) if optimization_only else ()
+    archived = frozenset(record.task_id for record in list_qualified_alpha_archive(connection))
     required = None
     if optimization_only:
+        decisions = tuple(d for d in load_qualified_evolution(
+            connection, excluded_task_ids=excluded_task_ids, mutations=mutations,
+        ) if not d.retired and d.task_id not in archived and d.correlation_state == "passed")
         # Evolution already considered all checked descendants, including submitted
         # replacements. Frontier membership only needs each active candidate's
         # complete ancestor chain and the roots, not unrelated completed backtests.
         parents = {mutation.child_task_id: mutation.parent_task_id for mutation in mutations}
         required = set(roots)
-        pending = [decision.task_id for decision in decisions if not decision.retired]
+        pending = [decision.task_id for decision in decisions]
         while pending:
             task_id = pending.pop()
             if task_id in required:
@@ -211,8 +213,6 @@ def load_signal_frontiers(
         if snapshot.task.task_id not in excluded_task_ids
     )
     evidence = build_learning_evidence(completed)
-    # Ordinary research needs only the three curves of each actual recovery
-    # comparison. Unrelated historical curves cannot affect these branches.
     comparisons = () if optimization_only else load_recovery_comparisons(connection, snapshots=completed)
     recovery_alphas: dict[str, set[str]] = {}
     for comparison in comparisons:
@@ -234,6 +234,8 @@ def load_signal_frontiers(
         # Optimization uses checked lineage membership, which is independent of
         # recovery branches. Avoid rebuilding historical PnL correlations here.
         recovery_task_ids=recovery_task_ids(comparisons, recovery_series),
+        qualified_priorities=None if optimization_only else load_frontier_priorities(connection, completed, evidence),
+        archived_task_ids=archived,
     )
     if not optimization_only:
         return frontiers
@@ -241,9 +243,7 @@ def load_signal_frontiers(
                     for task_id in frontier.qualified_task_ids}
     facts = {record.task_id: record for record in evidence.records}
     grades = {snapshot.task.task_id: snapshot.result.grade for snapshot in completed}
-    archived = {record.task_id for record in list_qualified_alpha_archive(connection)}
-    optimizable = [decision for decision in decisions if not decision.retired and decision.task_id not in archived
-                   and grades[decision.task_id] in BELOW_TARGET_GRADES]
+    optimizable = [decision for decision in decisions if grades[decision.task_id] in BELOW_TARGET_GRADES]
     root_by_task.update(_independent_quality_roots(
         connection, [decision.task_id for decision in optimizable if decision.task_id not in root_by_task],
         admitted=[task_id for task_id in (decision.task_id for decision in optimizable) if task_id in root_by_task],
@@ -305,20 +305,16 @@ def _independent_quality_roots(
             candidates.append((snapshots[task_id], root))
     if not candidates:
         return {}
-    candidates.sort(key=lambda item: (-abs(item[0].result.sharpe), item[0].task.finished_at, item[0].task.task_id))
+    candidates.sort(key=lambda item: (quality_order_key(item[0].result, item[0].yearly_stats),
+                                      item[0].task.finished_at, item[0].task.task_id))
     kept = [(snapshots[task_id], None) for task_id in admitted]
     accounts = {snapshot.task.account_scope for snapshot, _ in candidates}
-    references = tuple(ref for account in sorted(accounts)
-                       for ref in list_platform_submitted_alphas(connection, account_scope=account))
     series = tuple(record for account in sorted(accounts) for record in list_pnl_series(
         connection, account_scope=account, platform_alpha_ids=frozenset(
-            [s.task.platform_alpha_id for s, _ in (*candidates, *kept) if s.task.account_scope == account]
-            + [ref.platform_alpha_id for ref in references if ref.account_scope == account])))
+            s.task.platform_alpha_id for s, _ in (*candidates, *kept) if s.task.account_scope == account)))
     correlations = PnlCorrelations(series)
     selected: dict[str, str] = {}
     for snapshot, root in candidates:
-        if assess_seed_correlation(snapshot, references, series, correlations=correlations).state != "passed":
-            continue
         others = tuple(other for other, other_root in kept if other_root != root)
         if assess_seed_redundancy(snapshot, others, correlations=correlations) != "passed":
             continue

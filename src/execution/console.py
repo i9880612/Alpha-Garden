@@ -101,24 +101,26 @@ class ConsoleReader:
                 for row in rows:
                     row["can_submit"] = row["task_id"] in submittable
             elif category == "archive":
-                ids = {s.task.task_id for s in load_submittable_qualified_candidates(connection, account_scope=account)}
-                rows = [row for row in rows if row["task_id"] in ids]
+                archive = load_submittable_qualified_candidates(connection, account_scope=account)
+                by_id = {row["task_id"]: row for row in rows}
+                rows = [by_id[s.task.task_id] for s in archive if s.task.task_id in by_id]
                 for row in rows:
                     row["can_submit"] = True
-            elif category == "candidates" and grade.startswith("RANKED_"):
-                ranked = list_ranked_submission_candidates(connection, account_scope=account,
-                                                           minimum_grade=grade.removeprefix("RANKED_"))
-                order = {item.record.task_id: index for index, item in enumerate(ranked)}
-                sources = {item.record.task_id: item.source for item in ranked}
-                rows = sorted((row for row in rows if row["task_id"] in order), key=lambda row: order[row["task_id"]])
-                for row in rows:
-                    row["submission_source"] = sources[row["task_id"]]
-                grade = ""  # The ranked list already applied its grade floor.
             elif category == "candidates":
-                ids = {item.task_id for item in list_submission_candidates(connection, account_scope=account,
-                    source="queue" if grade in {"", "SPECTACULAR"} else "qualified_archive",
-                    grade=grade if grade not in {"", "SPECTACULAR"} else None)}
-                rows = [row for row in rows if row["task_id"] in ids]
+                by_id = {row["task_id"]: row for row in rows}
+                if grade.startswith("RANKED_"):
+                    ranked = list_ranked_submission_candidates(connection, account_scope=account,
+                                                               minimum_grade=grade.removeprefix("RANKED_"))
+                    rows = [{**by_id[item.record.task_id], "submission_source": item.source}
+                            for item in ranked if item.record.task_id in by_id]
+                    grade = ""  # The ranked list already applied its grade floor.
+                else:
+                    candidates = list_submission_candidates(
+                        connection, account_scope=account,
+                        source="queue" if grade in {"", "SPECTACULAR"} else "qualified_archive",
+                        grade=grade if grade not in {"", "SPECTACULAR"} else None,
+                    )
+                    rows = [by_id[item.task_id] for item in candidates if item.task_id in by_id]
             elif category == "submitted":
                 by_alpha = {}
                 for row in rows:

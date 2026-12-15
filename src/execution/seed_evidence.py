@@ -36,7 +36,7 @@ def capture_next_seed_series(
         existing = {alpha for alpha, (captured, retry_at) in states.items()
                     if captured or (retry_at is not None and datetime.fromisoformat(retry_at) > now)}
         # Only capture/backfill PnL for results that actually feed SC checks, seed
-        # frontiers, combo companions, or recent cure learning.
+        # frontiers, or combo companions.
         submitted_ids = {r.platform_alpha_id for r in references}
         checked_pool = tuple(s for s in completed if s.task.platform_alpha_id not in submitted_ids)
         required_task_ids = pnl_required_task_ids(

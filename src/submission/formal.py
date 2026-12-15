@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -21,19 +21,6 @@ class FormalCheckAssessment:
     statuses: tuple[tuple[str, str], ...]
     failed_checks: tuple[str, ...]
     unresolved_checks: tuple[str, ...]
-
-
-@dataclass(frozen=True, slots=True)
-class FormalSubmissionCandidate:
-    task_id: str
-    cycle_number: int
-    family_root_task_id: str
-    platform_alpha_id: str
-    formula: str
-    normalized_formula: str
-    sharpe: float
-    fitness: float
-    finished_at: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,30 +81,6 @@ def qualified_archive_eligible(snapshot: BacktestSnapshot, check_payload: object
         and formal_submission_grade_rejection(snapshot.result.grade) is not None
         and assess_formal_check_payload(check_payload).state == "passed"
     )
-
-
-def select_next_family_candidate(
-    candidates: Sequence[FormalSubmissionCandidate],
-) -> FormalSubmissionCandidate | None:
-    if not isinstance(candidates, Sequence) or isinstance(candidates, (str, bytes)):
-        raise ValueError("formal_submission_candidates_invalid")
-    candidates_by_family: dict[str, list[FormalSubmissionCandidate]] = {}
-    task_ids: set[str] = set()
-    for candidate in candidates:
-        _validate_candidate(candidate)
-        if candidate.task_id in task_ids:
-            raise ValueError("formal_submission_candidate_duplicate")
-        task_ids.add(candidate.task_id)
-        candidates_by_family.setdefault(candidate.family_root_task_id, []).append(
-            candidate
-        )
-    if not candidates_by_family:
-        return None
-    selected_family = min(
-        candidates_by_family.values(),
-        key=_family_order,
-    )
-    return min(selected_family, key=_within_family_order)
 
 
 def assess_formal_check_payload(payload: object) -> FormalCheckAssessment:
@@ -232,51 +195,3 @@ def _pending_assessment(
         failed_checks=(),
         unresolved_checks=tuple(sorted(unresolved)),
     )
-
-
-def _family_order(
-    candidates: Sequence[FormalSubmissionCandidate],
-) -> tuple[object, ...]:
-    highest_sharpe = max(candidate.sharpe for candidate in candidates)
-    highest_fitness = max(
-        candidate.fitness
-        for candidate in candidates
-        if candidate.sharpe == highest_sharpe
-    )
-    return (
-        -highest_sharpe,
-        -highest_fitness,
-        candidates[0].family_root_task_id,
-    )
-
-
-def _within_family_order(
-    candidate: FormalSubmissionCandidate,
-) -> tuple[object, ...]:
-    return (
-        candidate.sharpe,
-        -candidate.fitness,
-        candidate.finished_at,
-        candidate.task_id,
-    )
-
-
-def _validate_candidate(candidate: FormalSubmissionCandidate) -> None:
-    if not isinstance(candidate, FormalSubmissionCandidate):
-        raise ValueError("formal_submission_candidate_invalid")
-    if (
-        isinstance(candidate.cycle_number, bool)
-        or not isinstance(candidate.cycle_number, int)
-        or candidate.cycle_number <= 0
-    ):
-        raise ValueError("formal_submission_candidate_invalid")
-    for value in (
-        candidate.task_id,
-        candidate.family_root_task_id,
-        candidate.platform_alpha_id,
-        candidate.formula,
-        candidate.normalized_formula,
-        candidate.finished_at,
-    ):
-        if not isinstance(value, str) or not value.strip():
-            raise ValueError("formal_submission_candidate_invalid")

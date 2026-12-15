@@ -72,7 +72,7 @@ export default function LoginPage() {
               <img className="ag-login-logo" src={logoUrl} alt="Alpha Garden" width="280" height="70" />
             </h1>
             <p className="mx-auto max-w-md text-sm leading-6 text-white/55">
-              这里可以让 Alpha 变成可培育、可学习、可进化的研究资产
+              从公式探索到回测验证，追踪每个 Alpha 的研究进展
             </p>
           </div>
           <form

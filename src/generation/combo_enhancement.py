@@ -173,15 +173,26 @@ def _term(expression: Expression) -> tuple[str, float]:
     return f"zscore({text})", 1.0
 
 
-def companion_markers(expression: Expression) -> tuple[str, ...]:
-    """Texts a companion leaves in a child formula built with it (current and older forms)."""
+def companion_terms(expression: Expression) -> frozenset[str]:
+    """Complete terms emitted today and by the original zscore-only generator."""
     text = render_formula(expression)
-    return (f"zscore({text})", f"*{text}", f"+{text}", f"-{text}")
+    return frozenset((text, f"zscore({text})"))
 
 
-def companion_marker(expression: Expression) -> str:
-    """The zscore form older children were written in."""
-    return companion_markers(expression)[0]
+def added_companion_term(before: str, after: str) -> str | None:
+    """Only the whole right operand of this enhancement consumes a companion."""
+    try:
+        parent = parse_formula(before).expression
+        child = parse_formula(after).expression
+    except FormulaSyntaxError:
+        return None
+    if (not isinstance(child, Binary) or child.operator not in {"+", "-"}
+            or render_formula(child.left) not in companion_terms(parent)):
+        return None
+    term = child.right
+    if isinstance(term, Binary) and term.operator == "*" and isinstance(term.left, Literal):
+        term = term.right
+    return render_formula(term)
 
 
 def _subperiods_consistent(x: list[float], y: list[float], sign: int) -> bool:

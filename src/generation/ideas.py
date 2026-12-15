@@ -16,7 +16,10 @@ from generation.candidate import FormulaCandidate, exploration_candidate
 from generation.catalog import GenerationCatalog
 from generation.field_profiles import FieldProfile, FieldProfileSet
 from generation.formula import (
+    Binary,
     Expression,
+    Literal,
+    Prefix,
     analyze_formula,
     formula_fingerprint,
     render_formula,
@@ -570,8 +573,9 @@ def plan_idea_batch(
         open_variants = [v for v in variants if v.fingerprint not in excluded_fingerprints
                          and v.legacy_fingerprint not in excluded_fingerprints]
         random.shuffle(open_variants)
-        # pop() takes from the end: reviewed variants go last so they are used up first.
-        open_variants.sort(key=lambda variant: variant.reviewed)
+        # pop() draws reviewed fields first. Within each tier, try long revisions
+        # before spending slots on the shorter windows, keeping their shuffled order.
+        open_variants.sort(key=lambda v: (v.reviewed, template_id == "revision" and v.window == 120))
         if open_variants:
             remaining[variants[0].family][template_id] = open_variants
     family_order = [family for family in FAMILIES if family in remaining]
@@ -658,8 +662,15 @@ class ComboParent:
     daily_pnl: Mapping[str, float]
 
 
+@dataclass(frozen=True, slots=True)
+class ComboPool:
+    parents: tuple[ComboParent, ...]
+    tried_pairs: tuple[tuple[ComboParent, ComboParent], ...] = ()
+
+
 COMBO_MIN_ABS_SHARPE = 0.7
 COMBO_MAX_CORRELATION = 0.5
+COMBO_PARENT_SHORTLIST = 120
 COMBO_MAX_PARENTS = 60
 COMBO_MAX_USES_PER_PARENT = 3
 # Parents this correlated are one idea written differently (the platform's own
@@ -669,9 +680,32 @@ COMBO_MAX_WEIGHT = 4.0
 _COMBO_MIN_OVERLAP_DAYS = 250
 
 
+def combo_parent_expressions(expression: Expression) -> tuple[Expression, Expression] | None:
+    """Recover the two single-template expressions from build_combo_variant's signed sum."""
+    if not isinstance(expression, Binary) or expression.operator not in {"+", "-"}:
+        return None
+
+    def unweighted(term: Expression) -> Expression:
+        if isinstance(term, Prefix) and term.operator == "-":
+            term = term.operand
+        if isinstance(term, Binary) and term.operator == "*":
+            weight = term.left
+            if isinstance(weight, Prefix) and weight.operator == "-":
+                weight = weight.operand
+            if isinstance(weight, Literal):
+                return term.right
+        return term
+
+    return unweighted(expression.left), unweighted(expression.right)
+
+
 def plan_combo_variants(
     parents: Iterable[ComboParent],
     catalog: GenerationCatalog,
+    *,
+    tried_pairs: Iterable[tuple[ComboParent, ComboParent]] = (),
+    accept: Callable[[IdeaVariant], bool] | None = None,
+    limit: int | None = None,
 ) -> tuple[IdeaVariant, ...]:
     """Pair strong parents from different families whose PnL moves independently.
 
@@ -679,17 +713,42 @@ def plan_combo_variants(
     above COMBO_SAME_IDEA_CORRELATION) count as one idea, and each idea joins at most a few
     pairs so one strong idea does not crowd out the rest. The calmer parent is weighted up
     to the louder one's daily PnL swing, which is what the expected Sharpe used for ordering
-    assumes. All limits are fixed, so the work per cycle stays bounded however much history
-    accumulates.
+    assumes. Prefer unseen pairs of ideas, then allow new expressions of previous
+    pairs. Only accepted candidates consume the pair and per-idea budgets.
     """
-    strong = sorted(
+    if limit is not None and limit <= 0:
+        return ()
+    ranked = sorted(
         (parent for parent in parents
          if abs(parent.sharpe) >= COMBO_MIN_ABS_SHARPE
          and parent.variant.template_id != COMBO_TEMPLATE_ID),
         key=lambda parent: (-abs(parent.sharpe), parent.variant.fingerprint),
-    )[:COMBO_MAX_PARENTS]
-    ideas = _idea_clusters(strong)
-    scored: list[tuple[float, int, int]] = []
+    )[:COMBO_PARENT_SHORTLIST]
+    leaders: list[ComboParent] = []
+    labels: list[int] = []
+    representatives: list[int] = []
+    others: list[int] = []
+    for i, parent in enumerate(ranked):
+        group = _matching_idea(parent, leaders)
+        if group is None:
+            group = len(leaders)
+            leaders.append(parent)
+            representatives.append(i)
+        else:
+            others.append(i)
+        labels.append(group)
+        if len(leaders) == COMBO_MAX_PARENTS:
+            break
+    if len(leaders) < 2:
+        return ()
+    selected = sorted((representatives + others)[:COMBO_MAX_PARENTS])
+    strong = [ranked[i] for i in selected]
+    ideas = [labels[i] for i in selected]
+    # Group numbers only mean something in this cycle. Map older parents to the
+    # same leaders even if their rank has since fallen outside the shortlist.
+    known = {p.variant.expression: group for p, group in zip(ranked, labels)}
+    tried = _tried_idea_pairs(tried_pairs, leaders, known)
+    scored: list[tuple[bool, float, int, int]] = []
     for i, first in enumerate(strong):
         for j in range(i + 1, len(strong)):
             second = strong[j]
@@ -699,12 +758,13 @@ def plan_combo_variants(
             if correlation is None or correlation > COMBO_MAX_CORRELATION:
                 continue
             expected = (abs(first.sharpe) + abs(second.sharpe)) / (2.0 + 2.0 * correlation) ** 0.5
-            scored.append((expected, i, j))
-    scored.sort(key=lambda item: (-item[0], item[1], item[2]))
+            repeated = frozenset((ideas[i], ideas[j])) in tried
+            scored.append((repeated, -expected, i, j))
+    scored.sort()
     uses: Counter[int] = Counter()
     paired: set[frozenset[int]] = set()
     combos: list[IdeaVariant] = []
-    for _, i, j in scored:
+    for _, _, i, j in scored:
         idea_pair = frozenset((ideas[i], ideas[j]))
         if (uses[ideas[i]] >= COMBO_MAX_USES_PER_PARENT
                 or uses[ideas[j]] >= COMBO_MAX_USES_PER_PARENT or idea_pair in paired):
@@ -715,29 +775,44 @@ def plan_combo_variants(
             signs=(1 if first.sharpe > 0 else -1, 1 if second.sharpe > 0 else -1),
             weights=_balancing_weights(first, second),
         )
-        if combo is None:
+        if combo is None or (accept is not None and not accept(combo)):
             continue
         uses[ideas[i]] += 1
         uses[ideas[j]] += 1
         paired.add(idea_pair)
         combos.append(combo)
+        if len(combos) == limit:
+            break
     return tuple(combos)
 
 
-def _idea_clusters(parents: list[ComboParent]) -> list[int]:
-    """Label each parent with the strongest earlier parent it nearly duplicates."""
-    labels: list[int] = []
-    leaders: list[int] = []
-    for index, parent in enumerate(parents):
-        for label, leader in enumerate(leaders):
-            correlation = _signed_correlation(parents[leader], parent)
-            if correlation is not None and correlation > COMBO_SAME_IDEA_CORRELATION:
-                labels.append(label)
-                break
-        else:
-            labels.append(len(leaders))
-            leaders.append(index)
-    return labels
+def _matching_idea(parent: ComboParent, leaders: list[ComboParent]) -> int | None:
+    for group, leader in enumerate(leaders):
+        correlation = _signed_correlation(leader, parent)
+        if correlation is not None and correlation > COMBO_SAME_IDEA_CORRELATION:
+            return group
+    return None
+
+
+def _tried_idea_pairs(
+    pairs: Iterable[tuple[ComboParent, ComboParent]],
+    leaders: list[ComboParent],
+    known: Mapping[Expression, int],
+) -> set[frozenset[int]]:
+    groups: dict[Expression, int | None] = dict(known)
+
+    def group(parent: ComboParent) -> int | None:
+        expression = parent.variant.expression
+        if expression not in groups:
+            groups[expression] = _matching_idea(parent, leaders)
+        return groups[expression]
+
+    tried = set()
+    for first, second in pairs:
+        a, b = group(first), group(second)
+        if a is not None and b is not None and a != b:
+            tried.add(frozenset((a, b)))
+    return tried
 
 
 def _balancing_weights(first: ComboParent, second: ComboParent) -> tuple[float, float]:

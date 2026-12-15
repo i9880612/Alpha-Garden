@@ -1,15 +1,14 @@
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from typing import Iterable
 
 from learning.evidence import (
-    LearningEvidenceRecord,
     LearningEvidenceSet,
-    MutationLearningEvidenceRecord,
     MutationLearningEvidenceSet,
 )
-from learning.seeds import SIGNAL_TARGET_CHECKS, signal_branch_is_safe
+from learning.seeds import SIGNAL_TARGET_CHECKS
 from learning.self_correlation import SelfCorrelationReference
 from learning.quality import QUALITY_IMPROVEMENT
 
@@ -18,10 +17,6 @@ from learning.quality import QUALITY_IMPROVEMENT
 class OptimizationActionEvidence:
     action: str
     comparable_count: int
-    repaired_count: int
-    safe_repaired_count: int
-    remaining_failed_count: int
-    unresolved_count: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,15 +85,6 @@ def include_self_correlation_targets(
     return ParentOptimizationTargetSet(tuple(records))
 
 
-@dataclass(slots=True)
-class _ActionCounts:
-    comparable_count: int = 0
-    repaired_count: int = 0
-    safe_repaired_count: int = 0
-    remaining_failed_count: int = 0
-    unresolved_count: int = 0
-
-
 def build_parent_optimization_targets(
     evidence: LearningEvidenceSet,
     mutation_evidence: MutationLearningEvidenceSet,
@@ -115,11 +101,11 @@ def build_parent_optimization_targets(
         raise ValueError("optimization_parent_duplicated")
 
     records_by_task = {record.task_id: record for record in evidence.records}
-    mutations_by_parent: dict[str, list[MutationLearningEvidenceRecord]] = {}
+    # Rotation uses direct attempts under the same account and settings.
+    counts_by_parent: defaultdict[str, Counter[str]] = defaultdict(Counter)
     for record in mutation_evidence.records:
-        if not record.comparison_available:
-            continue
-        mutations_by_parent.setdefault(record.parent_task_id, []).append(record)
+        if record.comparison_available:
+            counts_by_parent[record.parent_task_id][record.action] += 1
 
     built: list[ParentOptimizationTargets] = []
     for parent_task_id in sorted(parent_ids):
@@ -128,6 +114,10 @@ def build_parent_optimization_targets(
             raise ValueError("optimization_parent_result_missing")
         checks_by_name = {check.name: check for check in parent.checks}
         target_names = tuple(sorted(set(parent.failed_checks) & SIGNAL_TARGET_CHECKS))
+        actions = tuple(
+            OptimizationActionEvidence(action, count)
+            for action, count in sorted(counts_by_parent[parent_task_id].items())
+        )
         targets: list[OptimizationTarget] = []
         for check_name in target_names:
             check = checks_by_name.get(check_name)
@@ -152,11 +142,7 @@ def build_parent_optimization_targets(
                     platform_date=platform_date,
                     normalized_gap=normalized_gap,
                     gap_state=gap_state,
-                    actions=_action_evidence(
-                        check_name,
-                        mutations_by_parent.get(parent_task_id, ()),
-                        records_by_task,
-                    ),
+                    actions=actions,
                 )
             )
         built.append(
@@ -186,43 +172,3 @@ def normalized_failure_gap(
     if gap <= 0:
         return None, "status_value_conflict"
     return gap / abs(threshold), "available"
-
-
-def _action_evidence(
-    check_name: str,
-    records: Iterable[MutationLearningEvidenceRecord],
-    records_by_task: dict[str, LearningEvidenceRecord],
-) -> tuple[OptimizationActionEvidence, ...]:
-    counts_by_action: dict[str, _ActionCounts] = {}
-    for record in records:
-        counts = counts_by_action.setdefault(record.action, _ActionCounts())
-        counts.comparable_count += 1
-        if check_name in record.repaired_checks:
-            counts.repaired_count += 1
-            child = records_by_task.get(record.child_task_id)
-            if (
-                child is not None
-                and signal_branch_is_safe(child)
-                and "SELF_CORRELATION" in child.passed_checks
-                and not record.introduced_failed_checks
-                and not record.introduced_pending_checks
-                and not record.child_missing_checks
-                and not record.child_unexpected_checks
-                and record.child_non_sc_check_set_complete
-            ):
-                counts.safe_repaired_count += 1
-        elif check_name in record.remaining_failed_checks:
-            counts.remaining_failed_count += 1
-        else:
-            counts.unresolved_count += 1
-    return tuple(
-        OptimizationActionEvidence(
-            action=action,
-            comparable_count=counts.comparable_count,
-            repaired_count=counts.repaired_count,
-            safe_repaired_count=counts.safe_repaired_count,
-            remaining_failed_count=counts.remaining_failed_count,
-            unresolved_count=counts.unresolved_count,
-        )
-        for action, counts in sorted(counts_by_action.items())
-    )

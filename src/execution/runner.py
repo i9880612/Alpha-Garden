@@ -20,9 +20,7 @@ from execution.driver import advance_automated_run
 from execution.progress import RunProgress
 from execution.pnl import PNL_CAPTURE_ACTIONS
 from execution.run_recovery import advance_stopped_run_backtest, advance_stopped_run_check, remaining_stopped_run_seconds
-from execution.submission_checks import (
-    advance_deferred_submission_check, check_completed_backtest, next_deferred_submission_check,
-)
+from execution.submission_checks import advance_deferred_submission_check
 from execution.request_failures import (
     handle_automated_request_failure,
     remaining_automated_request_retry_seconds,
@@ -33,7 +31,6 @@ from execution.runs import (
     can_resume_independent_backtests,
     clear_automated_request_failures,
     complete_reconciled_finished_run,
-    fail_automated_run,
     submission_rate_limited,
 )
 from execution.runs import resume_automated_run_after_submission_reconciliation
@@ -50,7 +47,6 @@ from persistence.submissions import (
     list_formal_submission_attempts,
 )
 from worldquant.client import WorldQuantClient, WorldQuantRequestError
-from worldquant.catalog import WorldQuantCatalogProtocolError
 
 
 Clock = Callable[[], datetime]
@@ -87,6 +83,8 @@ def run_automated_run(
     wait = waiter or time.sleep
 
     initial_run = _load_run(database_path, run_id)
+    if initial_run.has_archived_sc_plan:
+        raise ValueError("automated_run_archived_plan")
     if initial_run.stop_reason == "user_paused":
         raise AutomatedRunPaused()
     progress = RunProgress(database_path, run_id)
@@ -97,30 +95,10 @@ def run_automated_run(
     step_count = 0
     platform_request_count = 0
     allow_independent_resume = initial_run.status == "failed"
-    sc_operators_checked = False
-    sc_operator_rejection = False
     while True:
         observed = _aware_time(current_time())
         run = _load_run(database_path, run_id)
         if run.status == "completed":
-            # Explicit recovery can collect due evidence without reopening the
-            # frozen plan. Future retries remain saved for a later invocation.
-            selected = None
-            if run.self_correlation_plan_json is not None:
-                with open_database(database_path) as connection:
-                    selected = next_deferred_submission_check(connection,
-                        account_scope=run.account_scope, run_id=run.run_id, observed_at=observed.isoformat())
-            if selected is not None and selected[1] == 0:
-                if not run.real_backtests_authorized:
-                    raise ValueError("automated_run_backtests_not_authorized")
-                if not client.authenticated:
-                    client.authenticate()
-                    authentication_performed = True
-                if check_completed_backtest(database_path, client, selected[0],
-                        observed_at=observed.isoformat(), recovered=True, include_deferred=True):
-                    step_count += 1
-                    platform_request_count += 1
-                    continue
             return _completion(
                 database_path,
                 run,
@@ -179,7 +157,7 @@ def run_automated_run(
             if backtest_reconciliation_required:
                 with open_database(database_path) as connection:
                     independent_work = can_resume_independent_backtests(connection, run)
-                if allow_independent_resume and independent_work and not sc_operator_rejection:
+                if allow_independent_resume and independent_work:
                     allow_independent_resume = False
                     resume_automated_run_after_submission_reconciliation(
                         database_path, run.run_id
@@ -211,14 +189,14 @@ def run_automated_run(
             ):
                 with open_database(database_path) as connection:
                     hard_stop = automated_run_has_hard_stop_evidence(connection, run)
-                if not hard_stop and not sc_operator_rejection:
+                if not hard_stop:
                     resume_automated_run_after_submission_reconciliation(
                         database_path,
                         run.run_id,
                     )
                     step_count += 1
                     continue
-            if initial_run.status != "failed" and not sc_operator_rejection:
+            if initial_run.status != "failed":
                 return _completion(database_path, run, step_count=step_count,
                                    platform_request_count=platform_request_count,
                                    authentication_performed=authentication_performed)
@@ -325,38 +303,6 @@ def run_automated_run(
                 clear_automated_request_failures(database_path, run.run_id)
             continue
 
-        if run.status == "running" and run.self_correlation_plan_json is not None and not sc_operators_checked:
-            from execution.sc_research import remaining_sc_formulas, require_sc_operators
-            with open_database(database_path) as connection:
-                formulas = remaining_sc_formulas(connection, run)
-            try:
-                if formulas:
-                    platform_request_count += 1
-                    operators = client.fetch_operators()
-                    require_sc_operators(formulas, frozenset(
-                        operator.name for operator in operators if "REGULAR" in operator.scope))
-            except WorldQuantRequestError as exc:
-                handle_automated_request_failure(database_path, run, exc,
-                    observed_at=_aware_time(current_time()).isoformat(),
-                    non_retryable_reason="platform_request_not_retryable")
-                continue
-            except ValueError as exc:
-                if isinstance(exc, WorldQuantCatalogProtocolError):
-                    reason = "sc_research_operator_catalog_invalid"
-                elif str(exc).startswith("sc_research_operator_unavailable:"):
-                    reason = str(exc)
-                else:
-                    raise
-                fail_automated_run(database_path, run.run_id,
-                    failed_at=_aware_time(current_time()).isoformat(), reason=reason)
-                sc_operator_rejection = True
-                progress.notice(f"SC 计划停止发送：{reason}；已发任务继续收取，原计划和额度记录保留。")
-                continue
-            sc_operators_checked = True
-            if formulas:
-                clear_automated_request_failures(database_path, run.run_id)
-                progress.notice("SC 算子预检通过：父公式及全部待发候选均在当前账号的 REGULAR 算子目录中。")
-
         try:
             recovered = advance_stopped_run_backtest(
                 database_path, client, account_scope=run.account_scope,
@@ -373,7 +319,6 @@ def run_automated_run(
             observed = _aware_time(current_time())
             if run.status == "running" and advance_deferred_submission_check(
                 database_path, client, account_scope=run.account_scope, observed_at=observed.isoformat(),
-                run_id=run.run_id if run.self_correlation_plan_json is not None else None,
             ):
                 step_count += 1
                 platform_request_count += 1

@@ -98,7 +98,6 @@ def advance_automated_cycle_backtests(
         raise ValueError("automated_run_status_invalid")
     counts = _counts(snapshots)
     if counts.terminal:
-        sc_research = run.self_correlation_plan_json is not None
         for snapshot in snapshots:
             # Local checks finish in place; only a platform read ends this step.
             if check_completed_backtest(database_path, client, snapshot.task.task_id,
@@ -120,7 +119,7 @@ def advance_automated_cycle_backtests(
             candidate_task_ids=tuple(s.task.task_id for s in snapshots if s.task.status == "completed"),
             admit_seeds=not run.optimization_only,
             research_task_ids=(tuple(s.task.task_id for s in snapshots)
-                               if sc_research or run.optimization_only else None),
+                               if run.optimization_only else None),
         )
         if seed_delay is not None:
             return _advance_result(

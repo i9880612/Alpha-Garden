@@ -28,6 +28,7 @@ def find_signal_duplicates(
     *,
     comparison_groups: Mapping[str, Hashable],
     correlations: PnlCorrelations | None = None,
+    priorities: Mapping[str, tuple] | None = None,
 ) -> tuple[SignalDuplicate, ...]:
     """Compare directly to retained representatives, never transitively.
 
@@ -39,7 +40,8 @@ def find_signal_duplicates(
     correlations = correlations or PnlCorrelations(series)
     representatives: dict[tuple, list[BacktestSnapshot]] = {}
     duplicates = []
-    for candidate in sorted(candidates, key=_representative_order):
+
+    for candidate in sorted(candidates, key=lambda item: _representative_order(item, priorities)):
         task = candidate.task
         if (task.account_scope, task.platform_alpha_id) not in available:
             continue
@@ -60,9 +62,12 @@ def find_signal_duplicates(
     return tuple(duplicates)
 
 
-def _representative_order(snapshot: BacktestSnapshot) -> tuple:
-    result = snapshot.result
-    return (
-        -QUALITY_GRADES.index(result.grade) if result.grade in QUALITY_GRADES else 1,
-        -result.sharpe, -result.fitness, datetime.fromisoformat(snapshot.task.finished_at), snapshot.task.task_id,
-    )
+def _representative_order(snapshot: BacktestSnapshot, priorities: Mapping[str, tuple] | None) -> tuple:
+    task, result = snapshot.task, snapshot.result
+    if priorities is not None and task.task_id in priorities:
+        quality = priorities[task.task_id]
+    else:
+        # Unqualified branches retain their original Sharpe-first ordering within a grade.
+        grade = -QUALITY_GRADES.index(result.grade) if result.grade in QUALITY_GRADES else 1
+        quality = (False, (grade, -result.sharpe, -result.fitness))
+    return quality, datetime.fromisoformat(task.finished_at), task.task_id

@@ -35,11 +35,10 @@ from persistence.submissions import (
 )
 from submission.formal import (
     BELOW_TARGET_GRADES,
-    FormalSubmissionCandidate,
     submission_queue_eligible,
     assess_formal_check_payload,
-    select_next_family_candidate,
 )
+from submission.opportunities import RANKED_GRADES, submission_order_key
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,9 +115,7 @@ def synchronize_submission_queue(
             enqueued_at=enqueued_at,
         )
         current = selected_by_formula.get(formula_identity)
-        if current is None or _snapshot_quality(snapshot) > _snapshot_quality(
-            current[1]
-        ):
+        if current is None or submission_order_key(snapshot) < submission_order_key(current[1]):
             selected_by_formula[formula_identity] = (record, snapshot)
 
     enqueued: list[str] = []
@@ -130,7 +127,7 @@ def synchronize_submission_queue(
         existing = queued_by_formula.get(formula_identity)
         if existing is not None and existing.task_id != record.task_id:
             existing_snapshot = _required_snapshot(connection, existing.task_id)
-            if _snapshot_quality(existing_snapshot) >= _snapshot_quality(snapshot):
+            if submission_order_key(existing_snapshot) <= submission_order_key(snapshot):
                 continue
             delete_formal_submission_queue_item(connection, existing.task_id)
             replaced.append(existing.task_id)
@@ -151,8 +148,9 @@ def list_submission_candidates(
         queue = list_formal_submission_queue(connection, account_scope=account_scope, run_id=run_id)
         if not queue:
             return ()
-        allowed = set(load_submission_opportunity_ids(connection, account_scope=account_scope))
-        return tuple(r for r in queue if r.task_id in allowed)
+        by_task = {r.task_id: r for r in queue}
+        plan = load_submission_opportunity_ids(connection, account_scope=account_scope)
+        return tuple(by_task[task_id] for task_id in plan if task_id in by_task)
     if source not in {"qualified_archive", "optimization"} or run_id is not None:
         raise ValueError("formal_submission_source_invalid")
     parents = _parent_map(list_backtest_mutations(connection))
@@ -163,14 +161,12 @@ def list_submission_candidates(
         # best alpha of an idea can end up reachable from nowhere.
         settled = ({record.task_id for record in list_qualified_alpha_archive(connection)}
                    | {record.task_id for record in list_formal_submission_queue(connection, account_scope=account_scope)})
-        allowed = set(load_submission_opportunity_ids(connection, account_scope=account_scope,
-                                                      include_optimization=True)) - settled
-        snapshots = tuple(_required_snapshot(connection, task_id) for task_id in sorted(allowed))
+        plan = load_submission_opportunity_ids(connection, account_scope=account_scope, include_optimization=True)
+        snapshots = tuple(_required_snapshot(connection, task_id) for task_id in plan if task_id not in settled)
     else:
         snapshots = load_submittable_qualified_candidates(connection, account_scope=account_scope)
-        allowed = {s.task.task_id for s in snapshots}
     for snapshot in snapshots:
-        if snapshot.task.account_scope != account_scope or snapshot.task.task_id not in allowed:
+        if snapshot.task.account_scope != account_scope:
             continue
         if grade is not None and snapshot.result.grade != grade:
             continue
@@ -187,7 +183,6 @@ def list_submission_candidates(
     return tuple(candidates)
 
 
-RANKED_GRADES = ("SPECTACULAR", "EXCELLENT", "GOOD", "AVERAGE", "INFERIOR")
 # Formulas still being optimized join a ranked submission only from this grade up: a GOOD
 # one still has room to climb, an EXCELLENT one rarely does.
 RANKED_OPTIMIZATION_MINIMUM_GRADE = "EXCELLENT"
@@ -216,21 +211,17 @@ def list_ranked_submission_candidates(
     optimization_allowed = allowed & set(RANKED_GRADES[:RANKED_GRADES.index(RANKED_OPTIMIZATION_MINIMUM_GRADE) + 1])
     found: dict[str, RankedSubmissionCandidate] = {}
     with shared_submission_plans():
-        listed = tuple((source, grades, list_submission_candidates(connection, account_scope=account_scope, source=source))
-                       for source, grades in (("queue", allowed), ("qualified_archive", allowed),
-                                              ("optimization", optimization_allowed)) if grades)
-    for source, grades, records in listed:
-        for record in records:
-            snapshot = _required_snapshot(connection, record.task_id)
-            if record.task_id in found or snapshot.result is None or snapshot.result.grade not in grades:
-                continue
-            found[record.task_id] = RankedSubmissionCandidate(record, source, snapshot.result.grade)
-
-    def rank(item: RankedSubmissionCandidate):
-        result = _required_snapshot(connection, item.record.task_id).result
-        return (RANKED_GRADES.index(item.grade), -result.fitness, -result.sharpe, item.record.task_id)
-
-    return tuple(sorted(found.values(), key=rank))
+        plan = load_submission_opportunity_ids(connection, account_scope=account_scope, include_optimization=True)
+        for source, grades in (("queue", allowed), ("qualified_archive", allowed),
+                               ("optimization", optimization_allowed)):
+            for record in list_submission_candidates(connection, account_scope=account_scope, source=source):
+                if record.task_id in found:
+                    continue
+                result = _required_snapshot(connection, record.task_id).result
+                if result is not None and result.grade in grades:
+                    found[record.task_id] = RankedSubmissionCandidate(record, source, result.grade)
+    # A source can narrow the combined plan, never reorder it or restore an excluded peer.
+    return tuple(found[task_id] for task_id in plan if task_id in found)
 
 
 def require_selected_submission(connection: sqlite3.Connection, *, account_scope: str, task_id: str,
@@ -313,8 +304,7 @@ def claim_next_submission_queue_item(
     }
     attempted_task_ids = {attempt.task_id for attempt in attempts}
 
-    candidates: list[FormalSubmissionCandidate] = []
-    queued_by_task_id = {record.task_id: record for record in queue}
+    queue_record = None
     for record in queue:
         snapshot = _required_snapshot(connection, record.task_id)
         if (
@@ -334,27 +324,15 @@ def claim_next_submission_queue_item(
             if source == "queue":
                 delete_formal_submission_queue_item(connection, record.task_id)
             continue
-        candidates.append(
-            FormalSubmissionCandidate(
-                task_id=record.task_id,
-                cycle_number=record.cycle_number,
-                family_root_task_id=record.family_root_task_id,
-                platform_alpha_id=snapshot.task.platform_alpha_id,
-                formula=snapshot.task.formula,
-                normalized_formula=record.normalized_formula,
-                sharpe=snapshot.result.sharpe,
-                fitness=snapshot.result.fitness,
-                finished_at=snapshot.task.finished_at,
-            )
-        )
-    candidate = select_next_family_candidate(candidates)
-    if candidate is None:
+        # Keep checking stale entries, but preserve the planner's first authorized choice.
+        if queue_record is None:
+            queue_record = record
+    if queue_record is None:
         return None
-    queue_record = queued_by_task_id[candidate.task_id]
     attempt = create_formal_submission_attempt(
         connection,
         FormalSubmissionAttemptRecord(
-            task_id=candidate.task_id,
+            task_id=queue_record.task_id,
             run_id=queue_record.run_id,
             cycle_number=queue_record.cycle_number,
             family_root_task_id=queue_record.family_root_task_id,
@@ -376,7 +354,7 @@ def claim_next_submission_queue_item(
     )
     if source == "queue":
         delete_formal_submission_queue_item(connection, queue_record.task_id)
-    consume_qualified_alpha_archive(connection, task_id=candidate.task_id)
+    consume_qualified_alpha_archive(connection, task_id=queue_record.task_id)
     return attempt
 
 
@@ -399,17 +377,6 @@ def _required_snapshot(
     if snapshot is None:
         raise ValueError("formal_submission_queue_task_missing")
     return snapshot
-
-
-def _snapshot_quality(snapshot: BacktestSnapshot) -> tuple[object, ...]:
-    if snapshot.result is None or snapshot.task.finished_at is None:
-        raise ValueError("formal_submission_queue_result_missing")
-    return (
-        snapshot.result.sharpe,
-        snapshot.result.fitness,
-        snapshot.task.finished_at,
-        snapshot.task.task_id,
-    )
 
 
 def _parent_map(

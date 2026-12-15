@@ -397,7 +397,7 @@ def _advance_real_backtest_once(
     if context.snapshot.yearly_stats is not None:
         raise ValueError("real_backtest_pending_facts_conflict")
     # The score is safely stored. Capture PnL before yearly stats when this formula
-    # actually feeds SC checks, seed evolution, combo companions, or cure learning.
+    # actually feeds SC checks, seed evolution, or combo companions.
     with open_database(database_path) as connection:
         needs_pnl = task_requires_pnl(connection, context.snapshot)
     if needs_pnl:

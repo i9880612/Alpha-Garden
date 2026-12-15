@@ -151,7 +151,7 @@ def checked_result(
     ), observed_at=observed_at)
 
 
-def test_every_completed_result_collects_pnl_including_failed_quality(pending_seed):
+def test_backfill_skips_improved_children_without_an_independent_pnl_use(pending_seed):
     case, root = pending_seed
     with open_database(case.database_path) as connection:
         initialize_formula_idea_schema(connection)
@@ -163,12 +163,12 @@ def test_every_completed_result_collects_pnl_including_failed_quality(pending_se
         record_formula_idea(connection, FormulaIdeaRecord(
             companion.task.task_id, "reversal", "price_action", ("close",), "h",
         ))
-        cured_child = checked_result(
+        improved_child = checked_result(
             connection, "10", failed_checks={"LOW_SHARPE", "LOW_FITNESS"}, sharpe=0.95, fitness=0.7, returns=0.09,
         )
         create_backtest_mutation(connection, BacktestMutationRecord(
-            cured_child.task.task_id, companion.task.task_id, "field_swap", "formula",
-            companion.task.formula, cured_child.task.formula,
+            improved_child.task.task_id, companion.task.task_id, "field_swap", "formula",
+            companion.task.formula, improved_child.task.formula,
         ))
         checked_result(
             connection, "11", failed_checks={"LOW_SHARPE", "LOW_FITNESS"}, sharpe=0.4, fitness=0.2,
@@ -182,15 +182,14 @@ def test_every_completed_result_collects_pnl_including_failed_quality(pending_se
         series(platform_alpha_id, [math.sin(i) for i in range(300)]).points)
     results = [capture_next_seed_series(case.database_path, client, account_scope="group-account",
                                         observed_at="2026-09-09T00:00:00+00:00", candidate_task_ids=())
-               for _ in range(7)]
-    assert results == [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, None]
+               for _ in range(6)]
+    assert results == [0.0, 0.0, 0.0, 0.0, 0.0, None]
     assert [call.kwargs["platform_alpha_id"] for call in client.fetch_pnl.call_args_list] == [
         "reference",
         root.task.platform_alpha_id,
         eligible.task.platform_alpha_id,
         seed_failed.task.platform_alpha_id,
         companion.task.platform_alpha_id,
-        cured_child.task.platform_alpha_id,
     ]
     client.fetch_formal_submission_check.assert_not_called()
     client.submit_formal_alpha.assert_not_called()
@@ -211,7 +210,7 @@ def test_backfill_selection_does_not_decode_unrelated_curves(pending_seed, monke
     client.fetch_pnl.assert_called_once_with(platform_alpha_id="reference")
 
 
-def test_sc_research_collects_failed_candidate_evidence_without_historical_backfill(pending_seed):
+def test_optimization_collects_required_candidate_evidence_without_historical_backfill(pending_seed):
     case, _ = pending_seed
     with open_database(case.database_path) as connection:
         checked_result(connection, "7")
@@ -221,7 +220,7 @@ def test_sc_research_collects_failed_candidate_evidence_without_historical_backf
         series(platform_alpha_id, [math.cos(i) for i in range(300)]).points)
     ids = (candidate.task.task_id,)
     outcomes = [capture_next_seed_series(case.database_path, client, account_scope="group-account",
-        observed_at="2026-09-09T00:00:00+00:00", candidate_task_ids=ids, research_task_ids=ids)
+        observed_at="2026-09-09T00:00:00+00:00", candidate_task_ids=ids, research_task_ids=ids, admit_seeds=False)
         for _ in range(3)]
     assert outcomes == [0.0, 0.0, None]
     assert [call.kwargs["platform_alpha_id"] for call in client.fetch_pnl.call_args_list] == [

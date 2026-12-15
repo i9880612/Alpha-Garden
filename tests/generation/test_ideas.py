@@ -245,6 +245,18 @@ def test_reviewed_variants_are_drawn_before_rule_tier_ones():
         assert flags == sorted(flags, reverse=True)  # all reviewed before any rule-tier
 
 
+def test_revision_prefers_120_days_and_keeps_both_shorter_windows_available():
+    pool = _pool()
+    revisions = pool.by_template()["revision"]
+    pool = replace(pool, variants=revisions)
+    for seed in range(5):
+        first = plan_idea_batch(pool, target_count=1, seed=seed).candidates[0].variant
+        assert first.window == 120
+        rest = plan_idea_batch(pool, target_count=2, seed=seed,
+                               excluded_fingerprints=frozenset({first.fingerprint}))
+        assert {item.variant.window for item in rest.candidates} == {22, 66}
+
+
 def test_batch_rejects_bad_requests_and_allows_zero():
     pool = _pool()
     assert plan_idea_batch(pool, target_count=0, seed=1).candidates == ()
@@ -322,6 +334,47 @@ def test_near_duplicate_parents_share_one_idea_budget():
     assert len(price_side) == COMBO_MAX_USES_PER_PARENT  # one budget for the three twins
     partners = [v.hypothesis.split("：")[1] for v in price_side]
     assert len(set(partners)) == len(partners)
+
+
+def test_independent_parent_beyond_top_60_gets_a_place_but_search_stops_at_120():
+    catalog = _catalog()
+    t = _pool(catalog=catalog).by_template()
+    # A crowded price family would otherwise fill every pairing slot.
+    prices = [v for variants in t.values() for v in variants if v.family == "price_action"]
+    crowd = [_parent(v, 1.5, 0.11) for v in prices]
+    value = _parent(t["value"][0], 1.0, 0.53)
+    assert len(crowd) >= 60
+    assert len(plan_combo_variants([*crowd[:60], value], catalog)) == 1
+    assert not plan_combo_variants([*crowd[:60], *crowd[:60], value], catalog)
+
+
+def test_untried_group_pair_precedes_stronger_repeat_but_repeat_can_fill_a_slot():
+    catalog = _catalog()
+    t = _pool(catalog=catalog).by_template()
+    old = _parent(t["reversal"][0], 1.1, 0.11)
+    replacement = _parent(t["mean_deviation"][0], 2.0, 0.11, noise=0.05)
+    value = _parent(t["value"][0], 1.8, 0.53)
+    fresh = _parent(t["forward_value"][0], 0.8, 0.97)
+    parents = [replacement, value, fresh]
+    before = plan_combo_variants(parents, catalog)
+    assert value.variant.formula in before[0].formula
+    # The original parent is no longer eligible. Its PnL still identifies the group.
+    history = ((value, old),)
+    after = plan_combo_variants(parents, catalog, tried_pairs=history)
+    assert after == tuple(reversed(before))
+    assert fresh.variant.formula in after[0].formula
+    assert plan_combo_variants(parents, catalog, tried_pairs=history, limit=1) == after[:1]
+
+
+def test_rejected_combo_leaves_the_same_group_pair_available_to_another_formula():
+    catalog = _catalog()
+    t = _pool(catalog=catalog).by_template()
+    first = _parent(t["reversal"][0], 1.5, 0.11)
+    twin = _parent(t["reversal"][1], 1.1, 0.11)
+    partner = _parent(t["value"][0], 1.2, 0.53)
+    (combo,) = plan_combo_variants([first, twin, partner], catalog,
+                                  accept=lambda v: first.variant.formula not in v.formula, limit=1)
+    assert twin.variant.formula in combo.formula
 
 
 def test_calmer_parent_is_weighted_up_to_balance_the_combo():

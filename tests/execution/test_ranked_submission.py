@@ -27,10 +27,13 @@ def test_ranked_candidates_mix_sources_best_first_with_floors():
                  "optimization": ["excellent_opt", "good_opt", "good_high"]}
     snapshots = {"spectacular": _snapshot("SPECTACULAR", 2.4), "good_low": _snapshot("GOOD", 1.6),
                  "good_high": _snapshot("GOOD", 1.9), "average": _snapshot("AVERAGE", 1.4),
-                 "excellent_archived": _snapshot("EXCELLENT", 2.0), "excellent_opt": _snapshot("EXCELLENT", 2.2),
+                 "excellent_archived": _snapshot("EXCELLENT", 2.0), "excellent_opt": _snapshot("EXCELLENT", 1.9),
                  "good_opt": _snapshot("GOOD", 1.95)}
-    with patch.object(submission_queue, "list_submission_candidates",
-                      side_effect=lambda connection, *, account_scope, source: tuple(map(_record, by_source[source]))), \
+    # The planner can prefer a steadier optimization result despite its lower Fitness.
+    plan = ("spectacular", "excellent_opt", "excellent_archived", "good_opt", "good_high", "good_low", "average")
+    with patch.object(submission_queue, "load_submission_opportunity_ids", return_value=plan), \
+            patch.object(submission_queue, "list_submission_candidates",
+                         side_effect=lambda connection, *, account_scope, source: tuple(map(_record, by_source[source]))), \
             patch.object(submission_queue, "_required_snapshot", side_effect=lambda connection, task_id: snapshots[task_id]):
         ranked = list_ranked_submission_candidates(None, account_scope="a")
         strict = list_ranked_submission_candidates(None, account_scope="a", minimum_grade="EXCELLENT")

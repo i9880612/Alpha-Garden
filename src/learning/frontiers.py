@@ -6,6 +6,7 @@ from typing import Iterable
 
 from learning.evidence import LearningEvidenceRecord, LearningEvidenceSet
 from learning.optimization_targets import normalized_failure_gap
+from learning.quality import quality_order_key
 from learning.seeds import (
     SIGNAL_TARGET_CHECKS,
     signal_branch_is_safe,
@@ -77,6 +78,8 @@ def build_signal_frontiers(
     attempted_mutation_child_task_ids: Iterable[str] = (),
     *,
     recovery_task_ids: frozenset[str] = frozenset(),
+    qualified_priorities: dict[str, tuple] | None = None,
+    archived_task_ids: frozenset[str] = frozenset(),
 ) -> SignalFrontierSet:
     if not isinstance(evidence, LearningEvidenceSet):
         raise ValueError("signal_frontier_evidence_invalid")
@@ -113,6 +116,11 @@ def build_signal_frontiers(
     for children in children_by_parent.values():
         children.sort()
 
+    def qualified_priority(record: LearningEvidenceRecord) -> tuple:
+        priority = (qualified_priorities[record.task_id] if qualified_priorities
+                    else (False, quality_order_key(record)))
+        return priority, record.finished_at, record.task_id
+
     built: list[SignalFrontier] = []
     for root_task_id in roots:
         root = records_by_task.get(root_task_id)
@@ -140,16 +148,14 @@ def build_signal_frontiers(
         )
         qualified_parent_attempt_count = 0
         if qualified_records:
-            qualified_parent = min(
-                qualified_records,
-                key=lambda item: (-item.sharpe, item.finished_at, item.task_id),
-            )
+            qualified_parent = min(qualified_records, key=qualified_priority)
             qualified_parent_attempt_count = attempt_count_by_parent[
                 qualified_parent.task_id
             ]
             active_records = (
                 (qualified_parent,)
                 if qualified_parent_attempt_count < PARENT_ATTEMPT_BUDGET
+                and qualified_parent.task_id not in archived_task_ids
                 else ()
             )
         else:
@@ -176,6 +182,7 @@ def build_signal_frontiers(
                 for record in lineage
                 if record.task_id in recovery_task_ids
                 and record.task_id != qualified_parent.task_id
+                and record.task_id not in archived_task_ids
             )
             active_recovery = _bounded_frontier(tuple(
                 record

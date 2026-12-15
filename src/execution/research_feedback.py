@@ -9,13 +9,13 @@ from datetime import datetime, timedelta
 from evaluation.backtests import evaluate_backtest
 from execution.self_correlation import load_action_check_evidence, load_latest_submission_checks
 from generation.self_correlation import SELF_CORRELATION_REPAIR_FAMILIES
-from learning.action_effects import TaskRunEvidence, build_action_strategies
+from learning.action_effects import build_action_observations
 from learning.evidence import build_learning_evidence, build_mutation_learning_evidence
 from learning.quality import QUALITY_GRADES, QUALITY_IMPROVEMENT
 from learning.research_progress import ResearchObservation, ResearchProgress, assess_research_progress
 from persistence.backtests import get_backtest_task, list_backtest_mutations, list_completed_backtests
 from persistence.quality_research import list_quality_research_tasks
-from persistence.runs import get_automated_run, list_all_automated_run_backtests, list_automated_run_backtests
+from persistence.runs import get_automated_run, list_automated_run_backtests
 from persistence.seeds import list_signal_seeds
 from selection.settings import BacktestSettingsPolicy
 from submission.formal import local_formal_submission_eligible
@@ -59,19 +59,28 @@ def load_research_feedback(connection, run_id: str, *, observed_at: datetime) ->
     quality_ids = {item.task_id for item in list_quality_research_tasks(connection)}
     seeds = list_signal_seeds(connection)
     seed_ids = {item.root_task_id for item in seeds if datetime.fromisoformat(item.promoted_at) <= observed_at}
-    action_feedback = build_action_strategies(evidence, build_mutation_learning_evidence(evidence, mutations), (),
+    outcomes = build_action_observations(
+        evidence, build_mutation_learning_evidence(evidence, mutations),
         seed_root_task_ids=seed_ids,
-        task_runs=tuple(TaskRunEvidence(link.task_id, link.run_id) for link in list_all_automated_run_backtests(connection)),
-        explicit_self_correlations=load_action_check_evidence(connection, account_scope=run.account_scope, evidence_cutoff=observed_at))
+        run_task_ids=frozenset(snapshot.task.task_id for snapshot in snapshots),
+        explicit_self_correlations=load_action_check_evidence(
+            connection, account_scope=run.account_scope, evidence_cutoff=observed_at,
+        ),
+    )
     recent_tasks = {item.task.task_id for item in completed
                     if datetime.fromisoformat(item.task.finished_at) >= observed_at - timedelta(days=30)}
-    quality_outcomes = Counter(item.outcome for item in action_feedback.observations
-                               if item.run_id == run_id and item.target_name == QUALITY_IMPROVEMENT
-                               and item.child_task_id in recent_tasks)
-    significant = {item.child_task_id for item in action_feedback.observations if item.run_id == run_id
-                   and item.outcome == "safe_progress" and (item.target_name != QUALITY_IMPROVEMENT
-                       or item.parent_grade in QUALITY_GRADES and item.child_grade in QUALITY_GRADES
-                       and QUALITY_GRADES.index(item.child_grade) > QUALITY_GRADES.index(item.parent_grade))}
+    quality_outcomes = Counter(
+        item.outcome for item in outcomes
+        if item.target_name == QUALITY_IMPROVEMENT and item.child_task_id in recent_tasks
+    )
+    significant = {
+        item.child_task_id for item in outcomes
+        if item.outcome == "safe_progress" and (
+            item.target_name != QUALITY_IMPROVEMENT
+            or item.parent_grade in QUALITY_GRADES and item.child_grade in QUALITY_GRADES
+            and QUALITY_GRADES.index(item.child_grade) > QUALITY_GRADES.index(item.parent_grade)
+        )
+    }
     checks = load_latest_submission_checks(connection, account_scope=run.account_scope, observed_at=observed_at)
     policy = BacktestSettingsPolicy.from_config_dict(json.loads(run.settings_policy_json))
     has_initial_seed = False
@@ -116,7 +125,7 @@ def load_research_feedback(connection, run_id: str, *, observed_at: datetime) ->
             state in {"passed", "failed"}, new_seed or state == "passed" and task.task_id in significant, new_seed))
     progress = assess_research_progress(tuple(observations), has_initial_seed=has_initial_seed,
         max_cycles=run.max_cycles, max_backtests=run.max_backtests,
-        focused=run.optimization_only or run.self_correlation_plan_json is not None)
+        focused=run.optimization_only or run.has_archived_sc_plan)
     return ResearchFeedback(run_id, progress, tuple(ResearchSourceFeedback(source,
         *(count[key] for key in ("planned", "attempted", "qualified", "rejected", "pending", "request_failed")))
         for source, count in sorted(counts.items())), tuple(sorted(quality_outcomes.items())))

@@ -5,7 +5,10 @@ import sqlite3
 from datetime import datetime
 
 from learning.action_effects import ExplicitSelfCorrelationEvidence
-from learning.seed_correlation import submitted_seed
+from learning.pnl import PnlCorrelations
+from learning.quality import qualified_order_key
+from learning.seed_correlation import assess_seed_correlation, submitted_seed
+from learning.seeds import SIGNAL_TARGET_CHECKS
 from learning.signal_duplicates import SignalDuplicate, find_signal_duplicates
 from persistence.backtests import BacktestSnapshot
 from persistence.pnl import list_pnl_series
@@ -31,9 +34,12 @@ def load_ordinary_signal_duplicates(
     submitted = tuple(record for record in submitted_alphas
                       if datetime.fromisoformat(record.observed_at) <= observed_at)
     groups = {}
+    qualified = []
     for snapshot in candidates:
         task = snapshot.task
         statuses = {check.name: check.status for check in snapshot.result.checks}
+        if all(statuses.get(name) == "PASS" for name in SIGNAL_TARGET_CHECKS):
+            qualified.append(snapshot)
         latest = checks.get(task.task_id)
         if latest is not None and datetime.fromisoformat(latest.observed_at) < datetime.fromisoformat(task.finished_at):
             latest = None
@@ -43,9 +49,15 @@ def load_ordinary_signal_duplicates(
         # suppress the existing priority of unsubmitted research opportunities.
         groups[task.task_id] = (submitted_seed(snapshot, submitted), tuple(sorted(statuses.items())),
                                latest.other_checks_passed if latest is not None else None)
+    alpha_ids = {s.task.platform_alpha_id for s in candidates if s.task.platform_alpha_id is not None}
+    if qualified:
+        alpha_ids.update(ref.platform_alpha_id for ref in submitted)
     series = tuple(record for record in list_pnl_series(
-        connection, account_scope=account_scope,
-        platform_alpha_ids=frozenset(snapshot.task.platform_alpha_id for snapshot in candidates
-                                    if snapshot.task.platform_alpha_id is not None),
+        connection, account_scope=account_scope, platform_alpha_ids=frozenset(alpha_ids),
     ) if datetime.fromisoformat(record.observed_at) <= observed_at)
-    return find_signal_duplicates(candidates, series, comparison_groups=groups)
+    correlations = PnlCorrelations(series)
+    priorities = {s.task.task_id: qualified_order_key(
+        s, assess_seed_correlation(s, submitted, series, correlations=correlations).state,
+    ) for s in qualified}
+    return find_signal_duplicates(candidates, series, comparison_groups=groups,
+                                  correlations=correlations, priorities=priorities)

@@ -8,10 +8,10 @@ from datetime import datetime, timedelta
 
 from evaluation.backtests import evaluate_backtest
 from execution.progress import LOGGER_NAME
+from execution.qualified_candidates import load_frontier_priorities
 from generation.combo_enhancement import MIN_COMPANION_ABS_SHARPE
 from generation.direction import DIRECTION_REVERSAL
 from generation.ideas import COMBO_TEMPLATE_ID
-from learning.diagnosis import LEARNING_WINDOW_DAYS, mutation_outcome
 from learning.evidence import build_learning_evidence
 from learning.frontiers import build_signal_frontiers
 from learning.seeds import assess_signal_seed
@@ -19,13 +19,13 @@ from persistence.backtests import (
     BacktestMutationRecord,
     BacktestSnapshot,
     get_backtest_mutation,
-    get_backtest_task,
     list_backtest_mutations,
     list_completed_backtests,
     list_started_backtest_task_ids,
 )
 from persistence.database import open_database
 from persistence.pnl import PnlSeriesRecord, pnl_capture_states, save_pnl_series
+from persistence.qualified_archive import list_qualified_alpha_archive
 from persistence.seeds import list_signal_seeds
 from persistence.submissions import list_platform_submitted_alphas
 from worldquant.backtests import WorldQuantProtocolError
@@ -33,6 +33,7 @@ from worldquant.client import WorldQuantRequestError
 from worldquant.pnl import PnlObservation
 
 
+SEED_PNL_LOOKBACK_DAYS = 30
 PNL_CAPTURE_ACTIONS = frozenset({"pnl_captured", "pnl_pending"})
 
 
@@ -63,12 +64,14 @@ def active_frontier_task_ids(
     completed_snapshots = tuple(
         list_completed_backtests(connection) if completed is None else completed
     )
+    evidence = build_learning_evidence(completed_snapshots)
     frontiers = build_signal_frontiers(
-        build_learning_evidence(completed_snapshots),
+        evidence,
         mutations,
         roots,
         attempted_children,
-        recovery_task_ids=frozenset(),
+        qualified_priorities=load_frontier_priorities(connection, completed_snapshots, evidence),
+        archived_task_ids=frozenset(r.task_id for r in list_qualified_alpha_archive(connection)),
     )
     return frozenset(roots) | frozenset(frontiers.active_branch_task_ids)
 
@@ -77,7 +80,7 @@ def task_requires_pnl(
     connection: sqlite3.Connection,
     snapshot: BacktestSnapshot,
 ) -> bool:
-    """True when one backtest needs a local PnL curve for SC, seeds, combos, or cure learning."""
+    """True when one backtest needs a local PnL curve for SC, seeds, or combos."""
     alpha_id = snapshot.task.platform_alpha_id
     if snapshot.task.status not in {"pending", "completed"} or snapshot.result is None or not alpha_id:
         return False
@@ -113,14 +116,12 @@ def task_requires_pnl(
         is not None
     )
     mutation = get_backtest_mutation(connection, task_id)
-    parent = get_backtest_task(connection, mutation.parent_task_id) if mutation is not None else None
     return _classify_pnl_requirement(
         snapshot,
         is_submitted=is_submitted,
         is_persistent_research_ref=is_seed or is_recovery_ref,
         is_single_idea=is_single_idea,
         mutation=mutation,
-        parent_snapshot=parent,
     ) is not None
 
 
@@ -175,19 +176,8 @@ def pnl_required_task_ids(
         else frozenset()
     )
 
-    by_id = {snapshot.task.task_id: snapshot for snapshot in eligible_pool}
-    missing_parent_ids = frozenset(
-        mutation.parent_task_id
-        for snapshot in eligible_pool
-        if (mutation := mutations_by_child.get(snapshot.task.task_id)) is not None
-        and mutation.parent_task_id not in by_id
-    )
-    if missing_parent_ids:
-        for parent in list_completed_backtests(connection, task_ids=missing_parent_ids):
-            by_id[parent.task.task_id] = parent
-
     window_start = (
-        observed_at - timedelta(days=LEARNING_WINDOW_DAYS)
+        observed_at - timedelta(days=SEED_PNL_LOOKBACK_DAYS)
         if observed_at is not None
         else None
     )
@@ -202,14 +192,12 @@ def pnl_required_task_ids(
             else (snapshot.task.account_scope, alpha_id) in submitted_pairs
         )
         mutation = mutations_by_child.get(task_id)
-        parent = by_id.get(mutation.parent_task_id) if mutation is not None else None
         tier = _classify_pnl_requirement(
             snapshot,
             is_submitted=is_submitted,
             is_persistent_research_ref=task_id in persistent_research_ids,
             is_single_idea=task_id in single_idea_ids,
             mutation=mutation,
-            parent_snapshot=parent,
         )
         if tier == "long_lived":
             required.add(task_id)
@@ -230,7 +218,6 @@ def _classify_pnl_requirement(
     is_persistent_research_ref: bool,
     is_single_idea: bool,
     mutation: BacktestMutationRecord | None,
-    parent_snapshot: BacktestSnapshot | None,
 ) -> str | None:
     if is_submitted or is_persistent_research_ref:
         return "long_lived"
@@ -253,18 +240,6 @@ def _classify_pnl_requirement(
         mutation is None or mutation.action == DIRECTION_REVERSAL
     ):
         return "short_lived"
-    if (
-        mutation is not None
-        and parent_snapshot is not None
-        and parent_snapshot.result is not None
-    ):
-        outcome = mutation_outcome(
-            parent_snapshot.result,
-            snapshot.result,
-            mutation.action,
-        )
-        if outcome is not None and outcome.cured:
-            return "short_lived"
     return None
 
 
