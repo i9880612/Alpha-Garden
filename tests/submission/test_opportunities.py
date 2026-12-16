@@ -224,3 +224,40 @@ def test_yearly_stability_prefers_steady_alpha_within_same_grade_and_lineage_pea
     assert select_submission_opportunities(
         (steady, higher_grade), (), (), (*curves("steady"), series("higher_grade", [math.cos(i) for i in range(300)])),
     ) == ("higher_grade", "steady")
+
+
+def _risk_order(sharpe=2.45, fitness=2.08, grade="GOOD", *, known_years=False, missing=False):
+    a = formula("a", 2.50)
+    a.result.fitness = 2.10
+    b = formula("b", sharpe, grade)
+    b.result.fitness = fitness
+    if known_years:
+        a.yearly_stats = _is_years("a", (2.0, 2.0, 2.0, 2.0))
+    x = [math.sin(2 * math.pi * i / 300) for i in range(300)]
+    y = [math.cos(2 * math.pi * i / 300) for i in range(300)]
+    data = (series("a", x), series("b", y))
+    refs = (reference("ref"),)
+    if not missing:
+        data += (series("ref", [0.6 * i + 0.2 * j + 0.77 * math.sin(4 * math.pi * k / 300)
+                                for k, (i, j) in enumerate(zip(x, y))]),)
+    return select_submission_opportunities((a, b), (), refs, data)
+
+
+def test_lower_reference_correlation_breaks_close_quality_ties_only():
+    assert _risk_order() == ("b", "a")  # Exact 2% Sharpe boundary.
+    assert _risk_order(sharpe=2.449) == ("a", "b")
+    assert _risk_order(fitness=2.05) == ("a", "b")
+    assert _risk_order(grade="AVERAGE") == ("a", "b")
+    assert _risk_order(known_years=True) == ("a", "b")
+    assert _risk_order(missing=True) == ()
+
+
+def test_mean_reference_correlation_precedes_peak_and_does_not_chain_near_ties():
+    a, b, c = formula("a", 2.5), formula("b", 2.46), formula("c", 2.42)
+    waves = [[math.sin(2 * math.pi * n * i / 300) for i in range(300)] for n in range(1, 6)]
+    x, y, z, u, v = waves
+    data = (series("a", x), series("b", y), series("c", z),
+            series("r", [0.4 * i + 0.5 * j + math.sqrt(0.59) * k for i, j, k in zip(x, y, u)]),
+            series("s", [0.4 * i + math.sqrt(0.84) * j for i, j in zip(x, v)]))
+    # b has a higher maximum but a lower mean than a. c is outside a's band.
+    assert select_submission_opportunities((c, b, a), (), (reference("r"), reference("s")), data) == ("b", "a", "c")

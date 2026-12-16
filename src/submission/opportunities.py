@@ -1,4 +1,8 @@
 """Choose locally safe next submissions; each research lineage offers only its peak."""
+from decimal import Decimal
+from statistics import fmean
+
+from evaluation.yearly import assess_yearly_stability
 from evaluation.correlation import (
     CORRELATION_CALENDAR_YEARS, CORRELATION_CUTOFF, MIN_CORRELATION_INTERVALS, correlation_check,
 )
@@ -8,6 +12,49 @@ from learning.seed_correlation import assess_seed_correlation
 from persistence.backtests import BacktestSnapshot
 from persistence.pnl import PnlSeriesRecord
 from persistence.submissions import PlatformSubmittedAlphaRecord
+
+
+# Within the existing safe plan, allow a two-percent difference on both metrics.
+QUALITY_RATIO = Decimal("0.98")
+
+
+def _prefer_lower_correlation(ids, snapshots, assessments):
+    """Only reorder complete, pairwise comparable groups; retain the original order for ties."""
+    def stability(snapshot):
+        yearly = assess_yearly_stability(getattr(snapshot, "yearly_stats", None),
+                                        overall_sharpe=snapshot.result.sharpe)
+        return yearly.submission_stable if yearly else None
+
+    def risk(task_id):
+        assessment = assessments[task_id]
+        return fmean(value for _, value in assessment.peers), assessment.maximum
+
+    ranked = []
+    band = []
+    for task_id in ids:
+        s = snapshots[task_id]
+        check = assessments[task_id]
+        if (not check.required or check.compared != check.required
+                or len(check.peers) != check.required or check.maximum is None):
+            ranked.extend(sorted(band, key=risk))
+            band = []
+            ranked.append(task_id)
+            continue
+        metrics = (Decimal(str(s.result.fitness)), Decimal(str(s.result.sharpe)))
+        tier = (s.result.grade, stability(s))
+        if band:
+            lo = tuple(map(min, low, metrics))
+            hi = tuple(map(max, high, metrics))
+            if tier != group or any(a < b * QUALITY_RATIO for a, b in zip(lo, hi)):
+                ranked.extend(sorted(band, key=risk))
+                band = []
+        if not band:
+            low = high = metrics
+            group = tier
+        else:
+            low, high = lo, hi
+        band.append(task_id)
+    return tuple(ranked + sorted(band, key=risk))
 
 
 def submission_order_key(snapshot: BacktestSnapshot) -> tuple[tuple[int, int, float, float], tuple[str, str]]:
@@ -42,7 +89,8 @@ def select_submission_opportunities(
     quality-weighted scores and can block a stronger alpha for good. For the same
     reason a protected formula (still being optimized) holds a candidate back only if
     it is at least as good. This is a deterministic local ordering, not a claim of
-    global portfolio optimality. Correlation is pairwise, never a transitive family
+    global portfolio optimality. A final tie-break on mean and maximum submitted
+    correlation never changes who can be offered. Correlation is pairwise, never a transitive family
     group. The caller must partition accounts and apply UI/source filters afterwards.
 
     When lineage_roots maps task ids to their research lineage root, only the peak
@@ -68,7 +116,7 @@ def select_submission_opportunities(
         return correlation_check(correlation(candidate.task.task_id, submitted.task.task_id),
                                  candidate.result.sharpe, submitted.result.sharpe)
 
-    protected_states = {}
+    assessments = {}
 
     def same_lineage(first, second):
         if lineage_roots is None:
@@ -78,10 +126,10 @@ def select_submission_opportunities(
 
     def reference_state(snapshot):
         task_id = snapshot.task.task_id
-        if task_id not in protected_states:
-            protected_states[task_id] = assess_seed_correlation(
-                snapshot, references, series, correlations=correlations, require_candidate_curve=True).state
-        return protected_states[task_id]
+        if task_id not in assessments:
+            assessments[task_id] = assess_seed_correlation(
+                snapshot, references, series, correlations=correlations, require_candidate_curve=True)
+        return assessments[task_id].state
 
     # A lineage only ever submits its best formula that the submitted alphas do not
     # rule out (or already has). Every other member will never be banked, so nothing
@@ -147,4 +195,6 @@ def select_submission_opportunities(
         # peers remain history; independent formulas can be offered together.
         eligible = [other for other in eligible if other.task.task_id != chosen.task.task_id
                     and correlation(other.task.task_id, chosen.task.task_id) < CORRELATION_CUTOFF]
-    return tuple(result)
+    if len(result) < 2 or not references:
+        return tuple(result)
+    return _prefer_lower_correlation(result, by_id, assessments)
