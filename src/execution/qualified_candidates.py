@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
+
+from execution.progress import LOGGER_NAME
 from execution.quality_research import load_quality_budgets
 
 from learning.evidence import LearningEvidenceSet
@@ -271,14 +274,22 @@ def _plan_submission_opportunities(
     pending = tuple(s for s in list_completed_backtests(connection, task_ids=frozenset(waiting - passed_ids))
                     if s.task.account_scope == account_scope and local_formal_submission_eligible(s)
                     and available_for_check(s))
+    exclusions: dict[str, str] = {}
     ordered = select_submission_opportunities(
         tuple(s for s in available if s.task.task_id in sources), tuple(protected), references, series,
         pending=(*pending, *deferred),
-        correlations=correlations,
+        correlations=correlations, exclusions=exclusions,
         lineage_roots=_lineage_roots(mutations),
         submitted=_submitted_peak_snapshots(
             connection, account_scope=account_scope, references=references),
     )
+    if not ordered and exclusions and reserved_task_id is None:
+        # This is the account-wide plan, before the command's grade/source filter.
+        logging.getLogger(LOGGER_NAME).info(
+            "本账号本次规划暂无可提交候选。相关性证据不足 %s 条，明确冲突 %s 条。",
+            sum(state == "pending" for state in exclusions.values()),
+            sum(state == "failed" for state in exclusions.values()),
+        )
     return {task_id: sources[task_id] for task_id in ordered}
 
 

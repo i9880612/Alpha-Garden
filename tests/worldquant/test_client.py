@@ -331,6 +331,22 @@ class WorldQuantClientTests(unittest.TestCase):
         )
         self.assertTrue(executor.requests[2].full_url.endswith("/operators"))
 
+    def test_retry_after_http_date_never_replays_a_request(self):
+        from unittest.mock import patch
+
+        for raw, seconds in (("Wed, 21 Oct 2015 07:28:00 GMT", 60),
+                             ("Wed, 21 Oct 2015 07:26:00 GMT", None),
+                             ("not a deadline", None)):
+            with self.subTest(raw=raw), patch("worldquant.client.time.time", return_value=1445412420):
+                executor = FakeExecutor(self._response(200, {}),
+                                        self._response(429, {}, headers={"retry-after": raw}))
+                client = self._client(executor)
+                client.authenticate()
+                with self.assertRaises(WorldQuantRequestError) as raised:
+                    client.fetch_operators()
+                self.assertEqual(raised.exception.retry_after_seconds, seconds)
+                self.assertEqual(len(executor.requests), 2)
+
     def test_catalog_http_error_preserves_retry_after(self) -> None:
         executor = FakeExecutor(
             self._response(200, {}),

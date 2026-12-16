@@ -166,6 +166,25 @@ class SubmissionClient:
 
 
 class SubmissionQueueRunnerTests(unittest.TestCase):
+    def test_incomplete_pair_reports_missing_evidence_without_authentication(self):
+        import math
+        from tests.learning.test_seed_correlation import series
+
+        tasks, formulas = self._completed_run(("rank(close)", "rank(open)"))
+        with open_database(self.database_path) as connection:
+            for index, task in enumerate(tasks):
+                alpha = get_backtest_task(connection, task).task.platform_alpha_id
+                curve = series(alpha, [math.sin(i) for i in range(650)], "group-account")
+                points = curve.points[-301:] if index else curve.points[:301]
+                connection.execute("DELETE FROM platform_pnl_series WHERE platform_alpha_id=?", (alpha,))
+                save_pnl_series(connection, replace(curve, points=points))
+        client = SubmissionClient(formulas)
+        with self.assertLogs("execution.progress", level="INFO") as messages:
+            result = self._submit(client, FakeTime("2026-09-04T01:00:00+00:00"))
+        self.assertEqual(result.initial_queue_count, 0)
+        self.assertFalse(client.calls)
+        self.assertIn("相关性证据不足 2 条，明确冲突 0 条", " ".join(messages.output))
+
     def test_empty_submission_preserves_paused_plan(self):
         from execution.runs import set_automated_run_paused
 

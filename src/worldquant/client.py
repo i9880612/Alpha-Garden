@@ -7,6 +7,7 @@ import socket
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
 from http.cookiejar import CookieJar
 from http.client import IncompleteRead
 from urllib.error import HTTPError, URLError
@@ -703,7 +704,13 @@ def _retry_after_seconds(headers: Mapping[str, str]) -> float | None:
     try:
         parsed = float(raw_value)
     except ValueError:
-        return None
+        try:
+            deadline = parsedate_to_datetime(raw_value)
+            if deadline.tzinfo is None:
+                return None
+            parsed = deadline.timestamp() - time.time()
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
     return parsed if math.isfinite(parsed) and parsed > 0 else None
 
 

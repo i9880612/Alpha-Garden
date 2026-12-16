@@ -28,8 +28,12 @@ def select_submission_opportunities(
     lineage_roots: dict[str, str] | None = None,
     submitted: tuple[BacktestSnapshot, ...] = (),
     pending: tuple[BacktestSnapshot, ...] = (),
+    exclusions: dict[str, str] | None = None,
 ) -> tuple[str, ...]:
     """Return independent next steps; recompute after each confirmed submission.
+
+    If supplied, exclusions receives local correlation failures and missing
+    evidence for this call. It does not participate in ordering or eligibility.
 
     Quality comes first: higher grade, then yearly IS stability within the grade,
     then Fitness, then Sharpe, and only then the step that blocks the fewest other
@@ -112,11 +116,24 @@ def select_submission_opportunities(
         # candidate would block it. Unknown evidence remains protected.
         return reference_state(other) == "failed"
 
-    eligible = [s for s in candidates if all(preserves(s, other) for other in protected_peaks)
-                and reference_state(s) == "passed"]
-    # A missing pair cannot establish that either order preserves the other.
-    eligible = [s for s in eligible if all(other.task.task_id == s.task.task_id
-                or correlation(s.task.task_id, other.task.task_id) is not None for other in eligible)]
+    eligible = []
+    for candidate in candidates:
+        if not all(preserves(candidate, other) for other in protected_peaks):
+            continue
+        state = reference_state(candidate)
+        if state == "passed":
+            eligible.append(candidate)
+        elif exclusions is not None and state in {"failed", "pending"}:
+            exclusions[candidate.task.task_id] = state
+
+    # Compare against the same set throughout. Missing A/B evidence must not
+    # remove an independent C or make B eligible just because A was removed.
+    missing = {s.task.task_id for s in eligible if any(
+        other.task.task_id != s.task.task_id and correlation(s.task.task_id, other.task.task_id) is None
+        for other in eligible)}
+    if exclusions is not None:
+        exclusions.update(dict.fromkeys(missing, "pending"))
+    eligible = [s for s in eligible if s.task.task_id not in missing]
     result = []
     while eligible:
         def order(s):

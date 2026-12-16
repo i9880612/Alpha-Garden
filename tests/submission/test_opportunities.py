@@ -54,6 +54,20 @@ def test_independent_candidate_survives_while_high_correlation_peers_are_sequenc
     assert set(select_submission_opportunities((a, b, independent), (), (), data)) == {"b", "independent"}
 
 
+def test_missing_pair_explains_only_affected_candidates_without_changing_order():
+    from dataclasses import replace
+
+    a, b, c = (formula(name, 1.5) for name in "abc")
+    x, y, z = (series(name, [math.sin(i + n) for i in range(650)]) for n, name in enumerate("abc"))
+    data = replace(x, points=x.points[:301]), replace(y, points=y.points[-301:]), z
+    excluded = {}
+    assert select_submission_opportunities((a, b, c), (), (), data, exclusions=excluded) == ("c",)
+    assert excluded == {"a": "pending", "b": "pending"}
+    excluded = {}
+    assert select_submission_opportunities((), (), (), (), exclusions=excluded) == ()
+    assert not excluded
+
+
 def test_missing_pair_and_missing_reference_sharpe_do_not_imply_permission():
     a, b = formula("a", 1.5), formula("b", 1.7)
     assert select_submission_opportunities((a,), (b,), (), curves("a")) == ()

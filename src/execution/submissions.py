@@ -925,7 +925,8 @@ def _advance_formal_confirmation(
     request_failure_count: int = 0,
 ) -> FormalSubmissionAdvance:
     observed = _timestamp(observed_at)
-    assert attempt.submission_claimed_at is not None
+    if attempt.submission_claimed_at is None:
+        raise ValueError("formal_submission_claimed_at_invalid")
     remaining = run.max_pending_seconds - _elapsed_seconds(attempt.submission_claimed_at, observed)
     delay = (_timestamp(attempt.retry_not_before) - observed).total_seconds() if attempt.retry_not_before else 0
     # A later explicit command may wait for one reconciliation read. The
@@ -934,6 +935,7 @@ def _advance_formal_confirmation(
     if wait_budget <= 0 or delay > wait_budget:
         return _record_confirmation_unknown(
             database_path, run, attempt, observed_at=observed_at,
+            remaining=remaining,
             failure_code=attempt.failure_code or "formal_submission_confirmation_timeout",
             retry_after_seconds=None, stop=True, platform_request_performed=False,
         )
@@ -969,6 +971,7 @@ def _advance_formal_confirmation(
         delay = max(delay, 60.0 if limited else 0.0, (error.retry_after_seconds or 0.0) if error else 0.0)
         return _record_confirmation_unknown(
             database_path, run, attempt, observed_at=observed_at,
+            remaining=remaining,
             failure_code=(FORMAL_SUBMISSION_RATE_LIMITED if limited else
                           f"formal_submission_confirmation_unknown:{type(exc).__name__}:{exc}"),
             retry_after_seconds=delay or None,
@@ -1013,6 +1016,7 @@ def _advance_formal_confirmation(
             run,
             attempt,
             observed_at=observed_at,
+            remaining=remaining,
             failure_code="formal_submission_confirmation_pending",
             retry_after_seconds=(result.retry_after_seconds or _DEFAULT_RETRY_SECONDS)
             if result else _DEFAULT_RETRY_SECONDS,
@@ -1070,6 +1074,7 @@ def _record_confirmation_unknown(
     attempt: FormalSubmissionAttemptRecord,
     *,
     observed_at: str,
+    remaining: float,
     failure_code: str,
     retry_after_seconds: float | None,
     stop: bool = False,
@@ -1077,8 +1082,6 @@ def _record_confirmation_unknown(
     platform_request_performed: bool = True,
 ) -> FormalSubmissionAdvance:
     observed = _timestamp(observed_at)
-    assert attempt.submission_claimed_at is not None
-    remaining = run.max_pending_seconds - _elapsed_seconds(attempt.submission_claimed_at, observed)
     retry_after = max(retry_after_seconds or 0.0, _DEFAULT_RETRY_SECONDS)
     stop = stop or retry_after > remaining
     with open_database(database_path) as connection:
