@@ -23,27 +23,20 @@ class YearlyStability:
     recent_signed_sharpe: float
     recent_sharpe_ratio: float | None
 
-    @property
-    def companion_stable(self) -> bool:
-        return (
-            self.recent_years_positive
-            and self.non_positive_years * 2 < self.year_count
-            and (
-                self.recent_sharpe_ratio is None
-                or self.recent_sharpe_ratio >= MIN_COMPANION_RECENT_SHARPE_RATIO
-            )
-        )
+    def _stable(self, minimum_ratio: float) -> bool | None:
+        if not self.recent_years_positive or self.non_positive_years * 2 >= self.year_count:
+            return False
+        if self.recent_sharpe_ratio is None:
+            return None
+        return self.recent_sharpe_ratio >= minimum_ratio
 
     @property
-    def submission_stable(self) -> bool:
-        return (
-            self.recent_years_positive
-            and self.non_positive_years * 2 < self.year_count
-            and (
-                self.recent_sharpe_ratio is None
-                or self.recent_sharpe_ratio >= MIN_SUBMISSION_RECENT_SHARPE_RATIO
-            )
-        )
+    def companion_stable(self) -> bool | None:
+        return self._stable(MIN_COMPANION_RECENT_SHARPE_RATIO)
+
+    @property
+    def submission_stable(self) -> bool | None:
+        return self._stable(MIN_SUBMISSION_RECENT_SHARPE_RATIO)
 
 
 def assess_yearly_stability(
@@ -67,30 +60,15 @@ def assess_yearly_stability(
         return None
 
     ordered = [by_year[year] for year in sorted(by_year)]
-    sign = (
-        -1.0
-        if (
-            not isinstance(overall_sharpe, bool)
-            and isinstance(overall_sharpe, (int, float))
-            and math.isfinite(overall_sharpe)
-            and overall_sharpe < 0
-        )
-        else 1.0
-    )
+    comparable = (not isinstance(overall_sharpe, bool)
+                  and isinstance(overall_sharpe, (int, float))
+                  and math.isfinite(overall_sharpe) and overall_sharpe != 0)
+    sign = -1.0 if comparable and overall_sharpe < 0 else 1.0
     signed = [sign * value for value in ordered]
     non_positive = sum(1 for value in signed if value <= 0)
     min_signed = min(signed)
     recent_signed = sum(signed[-RECENT_WINDOW_YEARS:]) / RECENT_WINDOW_YEARS
-    ratio = (
-        recent_signed / abs(overall_sharpe)
-        if (
-            not isinstance(overall_sharpe, bool)
-            and isinstance(overall_sharpe, (int, float))
-            and math.isfinite(overall_sharpe)
-            and overall_sharpe != 0
-        )
-        else None
-    )
+    ratio = recent_signed / abs(overall_sharpe) if comparable else None
     return YearlyStability(
         year_count=len(signed),
         non_positive_years=non_positive,

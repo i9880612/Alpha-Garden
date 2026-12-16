@@ -22,7 +22,7 @@ def quality_order_key(
     """Lower ranks first. Insufficient annual evidence carries no penalty."""
     grade = RANKED_GRADES.index(result.grade) if result.grade in RANKED_GRADES else len(RANKED_GRADES)
     stability = assess_yearly_stability(yearly_stats, overall_sharpe=result.sharpe)
-    decaying = stability is not None and not stability.submission_stable
+    decaying = stability is not None and stability.submission_stable is False
     return grade, int(decaying), -result.fitness, -result.sharpe
 
 

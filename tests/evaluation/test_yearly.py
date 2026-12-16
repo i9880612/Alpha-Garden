@@ -50,6 +50,16 @@ def test_missing_or_incomplete_is_years_returns_none():
     ) is None
 
 
+def test_unavailable_overall_sharpe_cannot_establish_stability():
+    for overall in (None, 0, False, math.nan, math.inf):
+        stable_years = tuple(_stat(year, 1.1) for year in range(2020, 2024))
+        unknown = assess_yearly_stability(stable_years, overall_sharpe=overall)
+        assert unknown is not None
+        assert unknown.companion_stable is None and unknown.submission_stable is None
+        reversal = assess_yearly_stability((*stable_years, _stat(2024, -0.2)), overall_sharpe=overall)
+        assert reversal.companion_stable is False and reversal.submission_stable is False
+
+
 def test_healthy_five_year_profile_passes_both_companion_and_submission():
     stats = tuple(_stat(year, value) for year, value in (
         (2019, 1.4), (2020, 1.6), (2021, 1.1), (2022, 1.5), (2023, 1.3),
