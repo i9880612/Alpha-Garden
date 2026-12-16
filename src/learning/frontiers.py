@@ -158,25 +158,8 @@ def build_signal_frontiers(
                 and qualified_parent.task_id not in archived_task_ids
                 else ()
             )
-        else:
-            candidates = tuple(
-                record
-                for record in lineage
-                if not SIGNAL_TARGET_CHECKS <= set(record.passed_checks)
-            )
-            # Retired facts still dominate worse/equivalent descendants: expiry
-            # must not revive an older point or grant a duplicate fresh budget.
-            active_records = _bounded_frontier(
-                tuple(
-                    record
-                    for record in _nondominated(candidates)
-                    if attempt_count_by_parent[record.task_id] < PARENT_ATTEMPT_BUDGET
-                )
-            )
-        # A qualified ancestor must not suppress a measured decorrelated branch.
-        # Keep the existing lineage/root; reserve at most two of the three slots
-        # for its quality frontier. Dominance is evaluated before budget expiry.
-        if qualified_records:
+            # A qualified parent reserves one slot even after retirement.
+            # Only verified decorrelated branches can occupy the other slots.
             recovery_candidates = tuple(
                 record
                 for record in lineage
@@ -184,15 +167,13 @@ def build_signal_frontiers(
                 and record.task_id != qualified_parent.task_id
                 and record.task_id not in archived_task_ids
             )
-            active_recovery = _bounded_frontier(tuple(
-                record
-                for record in _nondominated(recovery_candidates)
-                if attempt_count_by_parent[record.task_id] < PARENT_ATTEMPT_BUDGET
-            ))
+            active_recovery = _bounded_frontier(recovery_candidates, attempt_count_by_parent)
             active_records = (
                 *active_records,
                 *active_recovery[: MAX_SIGNAL_FRONTIER_BRANCHES - 1],
             )
+        else:
+            active_records = _bounded_frontier(lineage, attempt_count_by_parent)
         branches = tuple(
             _frontier_branch(
                 root_task_id, record, attempt_count_by_parent[record.task_id]
@@ -318,10 +299,14 @@ def _dominates(
 
 def _bounded_frontier(
     candidates: tuple[LearningEvidenceRecord, ...],
+    attempt_count_by_parent: dict[str, int],
 ) -> tuple[LearningEvidenceRecord, ...]:
+    # Retired parents still dominate weaker or equivalent descendants. Check
+    # that before expiring them so retirement cannot refresh a trial budget.
     ordered = tuple(
         sorted(
-            candidates,
+            (item for item in _nondominated(candidates)
+             if attempt_count_by_parent[item.task_id] < PARENT_ATTEMPT_BUDGET),
             key=lambda item: (item.sharpe, -item.fitness, item.task_id),
         )
     )

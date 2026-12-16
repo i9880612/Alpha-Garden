@@ -335,11 +335,6 @@ def allocate_backtest_sources(
             optimization_only=optimization_only,
         )
 
-    ranked_branch_ids = {
-        branch_task_id
-        for ranked in ranked_by_root.values()
-        for branch_task_id, _targets in ranked
-    }
     selected = _round_robin_roots(
         ranked_by_root,
         source_by_branch=source_by_branch,
@@ -384,7 +379,6 @@ def allocate_backtest_sources(
                     branch_task_id: targets
                     for ranked in ranked_by_root.values()
                     for branch_task_id, targets in ranked
-                    if branch_task_id in ranked_branch_ids
                 },
             ),
         ),
@@ -438,15 +432,9 @@ def _round_robin_roots(
         )
     )
     selected: list[tuple[str, str, OptimizationTarget | None, str]] = []
-    qualified_evolution_counts: dict[str, int] = {
-        root_task_id: 0 for root_task_id in roots
-    }
-    branch_positions = {root_task_id: 0 for root_task_id in roots}
-    target_positions = {
-        (root_task_id, branch_task_id): 0
-        for root_task_id, ranked_branches in ranked_by_root.items()
-        for branch_task_id, _targets in ranked_branches
-    }
+    qualified_evolution_counts = dict.fromkeys(roots, 0)
+    branch_positions = dict.fromkeys(roots, 0)
+    target_positions = dict.fromkeys(source_by_branch, 0)
     remaining_by_family: dict[tuple[str, str], int] = {}
     for source in source_by_branch.values():
         for item in source.family_capacities:
@@ -467,177 +455,106 @@ def _round_robin_roots(
     quality_remaining = {source.quality_budget_key: source.quality_remaining
                          for source in source_by_branch.values() if source.quality_budget_key is not None}
     attempted_by_family = {
-        (source.branch_task_id, family.family): family.attempted_leaf_count
+        source.branch_task_id: {item.family: item.attempted_leaf_count for item in source.family_capacities}
         for source in source_by_branch.values()
-        for family in source.family_capacities
     }
     scheduled_research_by_family = {
-        (source.branch_task_id, family.family): family.attempted_leaf_count + family.unsubmitted_leaf_count
+        (source.branch_task_id, item.family): item.attempted_leaf_count + item.unsubmitted_leaf_count
         for source in source_by_branch.values()
-        for family in source.family_capacities
-        if family.family in SELF_CORRELATION_RESEARCH_FAMILIES
+        for item in source.family_capacities
+        if item.family in SELF_CORRELATION_RESEARCH_FAMILIES
     }
+
+    def next_choice(source, targets, *, repair):
+        branch = source.branch_task_id
+        if not remaining_by_parent[branch]:
+            return None
+        if (source.stage == QUALIFIED_EVOLUTION_STAGE and
+                qualified_evolution_counts[source.root_task_id] >= MAX_QUALIFIED_EVOLUTION_BACKTESTS_PER_LINEAGE):
+            return None
+        if repair and source.stage != QUALIFIED_EVOLUTION_STAGE:
+            return None
+
+        trials = ()
+        if sc_capacity and source.self_correlation is not None:
+            trials = tuple(
+                family for family in SELF_CORRELATION_RESEARCH_FAMILIES
+                if remaining_by_family.get((branch, family), 0)
+                and scheduled_research_by_family[branch, family] < INITIAL_SC_TRIALS_PER_FAMILY
+            )
+        # Unfinished comparisons wait for SC capacity, never ordinary slots.
+        if trials and not repair:
+            return None
+        if repair:
+            repairs = allowed_self_correlation_families(source.self_correlation)
+            if not any(remaining_by_family.get((branch, family), 0) for family in repairs):
+                return None
+
+        start = target_positions[branch]
+        for position in range(start, start + len(targets)):
+            target = targets[position % len(targets)]
+            if (_quality_allocation(source, target) and source.quality_budget_key is not None
+                    and not quality_remaining[source.quality_budget_key]):
+                continue
+            if trials:
+                # min preserves the declared order when trial counts tie.
+                family = min(trials, key=lambda f: scheduled_research_by_family[branch, f])
+                return position, target, family
+            families = repairs if repair else tuple(
+                f for f in _candidate_families_for_target(target, source)
+                if f not in SELF_CORRELATION_REPAIR_FAMILIES
+            )
+            available = tuple(f for f in families if remaining_by_family.get((branch, f), 0))
+            if available:
+                family = _candidate_family_order(
+                    target, available, attempted_by_family=attempted_by_family[branch],
+                    rotation_key=rotation_key, parent_task_id=branch, slot=len(selected),
+                    prescribed=source.prescribed_families,
+                )[0]
+                return position, target, family
+        return None
+
     sc_selected = 0
     while len(selected) < capacity:
-        # Spend existing improvement slots on eligible SC repairs first, rotating
-        # across roots. This is the research priority, not a learned quality score.
-        prefer_sc_repair = sc_selected < sc_capacity and any(
-            source_by_branch[branch_task_id].stage == QUALIFIED_EVOLUTION_STAGE
-            and remaining_by_parent[branch_task_id] > 0
-            and qualified_evolution_counts[root_task_id]
-            < MAX_QUALIFIED_EVOLUTION_BACKTESTS_PER_LINEAGE
-            and any(remaining_by_family.get((branch_task_id, family), 0) > 0
-                    for family in allowed_self_correlation_families(source_by_branch[branch_task_id].self_correlation))
-            for root_task_id, ranked_branches in ranked_by_root.items()
-            for branch_task_id, _targets in ranked_branches
-        )
-        # Ordinary slots prefer usable unsubmitted parents across all lineages.
-        # Re-evaluate after each round so exhausted/capped parents cannot block fallback.
-        prefer_unsubmitted = not prefer_sc_repair and any(
-            not source_by_branch[branch_task_id].is_submitted
-            and remaining_by_parent[branch_task_id] > 0
-            and (
-                source_by_branch[branch_task_id].stage != QUALIFIED_EVOLUTION_STAGE
-                or qualified_evolution_counts[root_task_id]
-                < MAX_QUALIFIED_EVOLUTION_BACKTESTS_PER_LINEAGE
-            )
-            and any(
-                family not in SELF_CORRELATION_REPAIR_FAMILIES
-                and remaining_by_family.get((branch_task_id, family), 0) > 0
-                for target in targets
-                for family in _candidate_families_for_target(
-                    target, source_by_branch[branch_task_id],
-                )
-            )
-            for root_task_id, ranked_branches in ranked_by_root.items()
-            for branch_task_id, targets in ranked_branches
-        )
-        progressed = False
-        for root_task_id in roots:
-            ranked_branches = ranked_by_root[root_task_id]
-            start = branch_positions[root_task_id]
-            for offset in range(len(ranked_branches)):
-                index = (start + offset) % len(ranked_branches)
-                branch_task_id, targets = ranked_branches[index]
-                source = source_by_branch[branch_task_id]
-                if prefer_unsubmitted and source.is_submitted:
-                    continue
-                if prefer_sc_repair and (
-                    source.stage != QUALIFIED_EVOLUTION_STAGE
-                    or not any(remaining_by_family.get((branch_task_id, family), 0) > 0
-                                for family in allowed_self_correlation_families(source.self_correlation))
-                ):
-                    continue
-                if remaining_by_parent[branch_task_id] == 0:
-                    continue
-                if (
-                    source.stage == QUALIFIED_EVOLUTION_STAGE
-                    and qualified_evolution_counts[root_task_id]
-                    >= MAX_QUALIFIED_EVOLUTION_BACKTESTS_PER_LINEAGE
-                ):
-                    continue
-                target_position = target_positions[(root_task_id, branch_task_id)]
-                selected_target: OptimizationTarget | None = None
-                selected_family: str | None = None
-                selected_target_position = target_position
-                for target_offset in range(len(targets)):
-                    current_position = target_position + target_offset
-                    target = targets[current_position % len(targets)]
-                    if (_quality_allocation(source, target)
-                            and source.quality_budget_key is not None
-                            and quality_remaining[source.quality_budget_key] <= 0):
+        # Try a complete round at each priority. Only a real allocation can
+        # prevent fallback, and a root gets at most one slot per round.
+        before = len(selected)
+        for priority in ("sc", "unsubmitted", "submitted"):
+            repair = priority == "sc"
+            if repair and sc_selected >= sc_capacity:
+                continue
+            for root in roots:
+                branches = ranked_by_root[root]
+                for offset in range(len(branches)):
+                    index = (branch_positions[root] + offset) % len(branches)
+                    branch, targets = branches[index]
+                    source = source_by_branch[branch]
+                    if not repair and source.is_submitted != (priority == "submitted"):
                         continue
-                    initial_families = tuple(
-                        family for family in SELF_CORRELATION_RESEARCH_FAMILIES
-                        if source.self_correlation is not None and sc_capacity > 0
-                        and scheduled_research_by_family.get((branch_task_id, family), 0) < INITIAL_SC_TRIALS_PER_FAMILY
-                        and remaining_by_family.get((branch_task_id, family), 0) > 0
-                    )
-                    initial_research = bool(initial_families)
-                    if initial_research and not prefer_sc_repair:
-                        # Finish the initial comparisons in SC slots; never
-                        # expand the run's SC reserve to force six trials.
+                    choice = next_choice(source, targets, repair=repair)
+                    if choice is None:
                         continue
-                    family_order = tuple(sorted(initial_families, key=lambda family: (
-                        scheduled_research_by_family.get((branch_task_id, family), 0),
-                        SELF_CORRELATION_RESEARCH_FAMILIES.index(family),
-                    ))) if initial_research else _candidate_family_order(
-                        target,
-                        (
-                            allowed_self_correlation_families(source.self_correlation)
-                            if prefer_sc_repair
-                            else tuple(f for f in _candidate_families_for_target(target, source)
-                                       if f not in SELF_CORRELATION_REPAIR_FAMILIES)
-                        ),
-                        attempted_by_family={
-                            item.family: attempted_by_family[
-                                (branch_task_id, item.family)
-                            ]
-                            for item in source.family_capacities
-                        },
-                        rotation_key=rotation_key,
-                        parent_task_id=branch_task_id,
-                        slot=len(selected),
-                        prescribed=source.prescribed_families,
-                    )
-                    family = next(
-                        (
-                            item
-                            for item in family_order
-                            if remaining_by_family.get(
-                                (branch_task_id, item),
-                                0,
-                            )
-                            > 0
-                        ),
-                        None,
-                    )
-                    if family is None:
-                        continue
-                    selected_target = target
-                    selected_family = family
-                    selected_target_position = current_position
+                    position, target, family = choice
+                    selected.append((root, branch, target, family))
+                    if repair:
+                        sc_selected += 1
+                    remaining_by_family[branch, family] -= 1
+                    remaining_by_parent[branch] -= 1
+                    if _quality_allocation(source, target) and source.quality_budget_key is not None:
+                        quality_remaining[source.quality_budget_key] -= 1
+                    attempted_by_family[branch][family] += 1
+                    if family in SELF_CORRELATION_RESEARCH_FAMILIES:
+                        scheduled_research_by_family[branch, family] += 1
+                    if source.stage == QUALIFIED_EVOLUTION_STAGE:
+                        qualified_evolution_counts[root] += 1
+                    target_positions[branch] = position + 1
+                    branch_positions[root] = (index + 1) % len(branches)
                     break
-                if selected_family is None:
-                    continue
-                selected.append(
-                    (
-                        root_task_id,
-                        branch_task_id,
-                        selected_target,
-                        selected_family,
-                    )
-                )
-                if prefer_sc_repair or selected_family in SELF_CORRELATION_REPAIR_FAMILIES:
-                    sc_selected += 1
-                remaining_by_family[(branch_task_id, selected_family)] -= 1
-                remaining_by_parent[branch_task_id] -= 1
-                if (_quality_allocation(source, selected_target)
-                        and source.quality_budget_key is not None):
-                    quality_remaining[source.quality_budget_key] -= 1
-                    if quality_remaining[source.quality_budget_key] == 0:
-                        for siblings in ranked_by_root.values():
-                            for sibling, sibling_targets in siblings:
-                                if (source_by_branch[sibling].quality_budget_key == source.quality_budget_key
-                                        and all(_quality_allocation(source_by_branch[sibling], item)
-                                                for item in sibling_targets)):
-                                    remaining_by_parent[sibling] = 0
-                attempted_by_family[(branch_task_id, selected_family)] += 1
-                if selected_family in SELF_CORRELATION_RESEARCH_FAMILIES:
-                    scheduled_research_by_family[(branch_task_id, selected_family)] = (
-                        scheduled_research_by_family.get((branch_task_id, selected_family), 0) + 1
-                    )
-                if source.stage == QUALIFIED_EVOLUTION_STAGE:
-                    qualified_evolution_counts[root_task_id] += 1
-                target_positions[(root_task_id, branch_task_id)] = (
-                    selected_target_position + 1
-                )
-                branch_positions[root_task_id] = (index + 1) % len(ranked_branches)
-                progressed = True
+                if len(selected) == capacity or (repair and sc_selected >= sc_capacity):
+                    break
+            if len(selected) > before:
                 break
-            if len(selected) == capacity or (prefer_sc_repair and sc_selected >= sc_capacity):
-                break
-        if not progressed:
+        else:
             break
     return tuple(selected)
 

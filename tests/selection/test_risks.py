@@ -25,6 +25,11 @@ from selection.risks import assess_candidate_risk, has_tail_risk_structure
 
 
 class CandidateRiskTests(unittest.TestCase):
+    def test_field_removed_from_catalog_makes_candidate_ineligible(self):
+        result = self._assess("rank(removed_field)")
+        self.assertFalse(result.eligible)
+        self.assertIn("unknown_field:removed_field", result.rejection_reasons)
+
     def test_zero_coverage_field_is_not_eligible(self) -> None:
         assessed = self._assess("rank(empty)")
 

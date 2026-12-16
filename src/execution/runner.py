@@ -94,17 +94,16 @@ def run_automated_run(
     step_count = 0
     platform_request_count = 0
     allow_independent_resume = initial_run.status == "failed"
+
+    def wait_after_pnl(retry_after: float | None) -> None:
+        # Account pacing cannot be shortened by another task's pending deadline.
+        wait(max(PNL_REQUEST_PAUSE_SECONDS, poll_interval_seconds, retry_after or 0.0))
+
     while True:
         observed = _aware_time(current_time())
         run = _load_run(database_path, run_id)
         if run.status == "completed":
-            return _completion(
-                database_path,
-                run,
-                step_count=step_count,
-                platform_request_count=platform_request_count,
-                authentication_performed=authentication_performed,
-            )
+            break
         with open_database(database_path) as connection:
             connection.execute("BEGIN IMMEDIATE")
             expired_unknown = expire_unknown_backtest_submissions(
@@ -136,11 +135,7 @@ def run_automated_run(
                         for a in list_formal_submission_attempts(connection, run_id=run.run_id)
                     )
                 ):
-                    return _completion(
-                        database_path, run, step_count=step_count,
-                        platform_request_count=platform_request_count,
-                        authentication_performed=authentication_performed,
-                    )
+                    break
             if formal_reconciliation_required:
                 if not client.authenticated:
                     client.authenticate()
@@ -158,13 +153,8 @@ def run_automated_run(
                     platform_request_count += 1
                 if reconciliation.action == "formal_submission_confirmed":
                     continue
-                return _completion(
-                    database_path,
-                    _load_run(database_path, run.run_id),
-                    step_count=step_count,
-                    platform_request_count=platform_request_count,
-                    authentication_performed=authentication_performed,
-                )
+                run = _load_run(database_path, run.run_id)
+                break
             if backtest_reconciliation_required:
                 with open_database(database_path) as connection:
                     independent_work = can_resume_independent_backtests(connection, run)
@@ -188,16 +178,9 @@ def run_automated_run(
                 platform_request_count += reconciliation.platform_request_count
                 if reconciliation.action in {"confirmed", "not_required"}:
                     continue
-                return _completion(
-                    database_path,
-                    _load_run(database_path, run.run_id),
-                    step_count=step_count,
-                    platform_request_count=platform_request_count,
-                    authentication_performed=authentication_performed,
-                )
-            if (
-                run.stop_reason == "submission_reconciliation_required"
-            ):
+                run = _load_run(database_path, run.run_id)
+                break
+            if run.stop_reason == "submission_reconciliation_required":
                 with open_database(database_path) as connection:
                     hard_stop = automated_run_has_hard_stop_evidence(connection, run)
                 if not hard_stop:
@@ -208,9 +191,7 @@ def run_automated_run(
                     step_count += 1
                     continue
             if initial_run.status != "failed":
-                return _completion(database_path, run, step_count=step_count,
-                                   platform_request_count=platform_request_count,
-                                   authentication_performed=authentication_performed)
+                break
             pending_seconds = remaining_stopped_run_seconds(
                 database_path,
                 account_scope=run.account_scope, run_id=run.run_id,
@@ -237,13 +218,7 @@ def run_automated_run(
                     progress.notice(
                         "恢复检查：本轮有请求超时未获平台确认，按规则不能继续原计划；"
                         "已完成的结果均已保存，可开始新一轮。")
-                return _completion(
-                    database_path,
-                    run,
-                    step_count=step_count,
-                    platform_request_count=platform_request_count,
-                    authentication_performed=authentication_performed,
-                )
+                break
             if pending_seconds > 0:
                 wait(min(60.0, pending_seconds))
                 continue
@@ -263,11 +238,9 @@ def run_automated_run(
                 step_count += 1
                 platform_request_count += int(recovered.platform_request_performed)
                 if recovered.action == "recovery_deferred":
-                    return _completion(database_path, run, step_count=step_count,
-                                       platform_request_count=platform_request_count,
-                                       authentication_performed=authentication_performed)
+                    break
                 if recovered.action in PNL_CAPTURE_ACTIONS:
-                    wait(max(PNL_REQUEST_PAUSE_SECONDS, poll_interval_seconds, recovered.retry_after_seconds or 0.0))
+                    wait_after_pnl(recovered.retry_after_seconds)
                     continue
             wait(poll_interval_seconds)
             continue
@@ -325,7 +298,7 @@ def run_automated_run(
                 step_count += 1
                 platform_request_count += int(recovered.platform_request_performed)
                 if recovered.action in PNL_CAPTURE_ACTIONS:
-                    wait(max(PNL_REQUEST_PAUSE_SECONDS, poll_interval_seconds, recovered.retry_after_seconds or 0.0))
+                    wait_after_pnl(recovered.retry_after_seconds)
                     continue
             observed = _aware_time(current_time())
             if run.status == "running" and advance_deferred_submission_check(
@@ -352,13 +325,8 @@ def run_automated_run(
         if advance.platform_request_performed:
             platform_request_count += 1
         if advance.run.status == "completed":
-            return _completion(
-                database_path,
-                advance.run,
-                step_count=step_count,
-                platform_request_count=platform_request_count,
-                authentication_performed=authentication_performed,
-            )
+            run = advance.run
+            break
         if advance.run.status == "failed":
             continue
         if advance.backtest_action in {"capacity_wait", "reconciliation_required"}:
@@ -382,29 +350,20 @@ def run_automated_run(
                 if reconciliation.reconciled_task_count:
                     continue
         if (advance.backtest_action or advance.action) in _PNL_REQUEST_ACTIONS:
-            # Account request pacing must not be shortened by a ready peer or
-            # its pending deadline. Deadlines remain unchanged and are checked
-            # again after the pause; no HTTP request is made during this wait.
-            wait(max(PNL_REQUEST_PAUSE_SECONDS, poll_interval_seconds, advance.retry_after_seconds or 0.0))
-        elif advance.retry_after_seconds is not None:
+            wait_after_pnl(advance.retry_after_seconds)
+            continue
+        delay = advance.retry_after_seconds
+        if delay is None and (advance.platform_request_performed or advance.backtest_action == "submission_in_progress"):
+            delay = poll_interval_seconds
+        if delay is not None:
             _wait_until_next_step(
-                database_path,
-                run.run_id,
-                current_time=current_time,
-                wait=wait,
-                requested_seconds=advance.retry_after_seconds,
+                database_path, run.run_id, current_time=current_time, wait=wait, requested_seconds=delay,
             )
-        elif (
-            advance.platform_request_performed
-            or advance.backtest_action == "submission_in_progress"
-        ):
-            _wait_until_next_step(
-                database_path,
-                run.run_id,
-                current_time=current_time,
-                wait=wait,
-                requested_seconds=poll_interval_seconds,
-            )
+
+    return _completion(
+        database_path, run, step_count=step_count, platform_request_count=platform_request_count,
+        authentication_performed=authentication_performed,
+    )
 
 
 def _wait_until_next_step(

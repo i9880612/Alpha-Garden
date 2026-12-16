@@ -89,6 +89,24 @@ class BacktestSourceAllocationTests(unittest.TestCase):
         self.assertEqual([a.candidate_family for a in result.signal_improvements], [SINGLE_WINDOW_MUTATION])
         self.assertEqual(result.exploration_count, 3)
 
+    def test_unfinished_sc_trials_do_not_block_other_parents_after_sc_reserve_is_used(self):
+        waiting = self._source("root-a", "waiting", 5, self_correlation=0.9,
+            stage=QUALIFIED_EVOLUTION_STAGE, families=QUALIFIED_EVOLUTION_FAMILIES,
+            family_counts={SELF_CORRELATION_RESEARCH_FAMILIES[0]: 2, SINGLE_WINDOW_MUTATION: 3})
+        submitted = self._source("root-b", "submitted", 4, is_submitted=True)
+        result = self._allocate(
+            requested_count=4, minimum_exploration_count=1, self_correlation_percent=25,
+            sources=(waiting, submitted),
+            settings=tuple(self._settings(parent, risk=None) for parent in ("waiting", "submitted")),
+            targets=(self._branch_targets("waiting", (self._target("SELF_CORRELATION"),)),
+                     self._branch_targets("submitted", (self._target("LOW_SHARPE"),))),
+        )
+        self.assertEqual(result.exploration_count, 1)
+        self.assertEqual([a.parent_task_id for a in result.signal_improvements],
+                         ["waiting", "submitted", "submitted"])
+        self.assertEqual(sum(a.candidate_family in SELF_CORRELATION_RESEARCH_FAMILIES
+                             for a in result.signal_improvements), 1)
+
     def test_ordinary_slots_exhaust_unsubmitted_capacity_before_submitted_fallback(self):
         for shared_root in (False, True):
             for capacity, budget, expected_unsubmitted in ((4, 20, 4), (1, 20, 1), (4, 1, 1), (0, 20, 0)):

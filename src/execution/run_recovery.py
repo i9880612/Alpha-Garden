@@ -117,7 +117,7 @@ def advance_stopped_run_backtest(
     if result.snapshot.task.status == "pending":
         progressed = (result.snapshot.task.platform_alpha_id != selected.task.platform_alpha_id
                       or result.snapshot.result != selected.result
-                      or result.action in {"pnl_captured", "pnl_pending"})
+                      or result.action in PNL_CAPTURE_ACTIONS)
         if progressed:
             return result
         with open_database(database_path) as connection:

@@ -75,7 +75,9 @@ def assess_candidate_risk(
     ) -> None:
         if isinstance(node, Name):
             field = catalog.field(node.value)
-            assert field is not None
+            if field is None:
+                reasons.add(f"unknown_field:{node.value}")
+                return
             if field.field_type not in {"MATRIX", "VECTOR"}:
                 return
             if field.coverage is None:
