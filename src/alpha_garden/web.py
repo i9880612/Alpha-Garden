@@ -16,7 +16,7 @@ from execution.console_jobs import ConsoleJobs
 from execution.console_series import ConsoleSeries
 from execution.quality_diagnosis import QualityDiagnosis
 from alpha_garden.web_events import ConsoleEvents
-from alpha_garden.web_auth import ConsoleAuth
+from alpha_garden.web_auth import CONSOLE_USERNAME, ConsoleAuth
 from persistence.console import read_console_database
 
 
@@ -74,7 +74,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 return self._static(parsed.path) if not write else self._json(404, {"error": "not_found"})
             authenticated = self.server.auth.authenticated(self.headers.get("Cookie"))
             if not write and parsed.path == "/api/auth":
-                return self._json(200, {"authenticated": authenticated, "username": "admin" if authenticated else None})
+                return self._json(200, {"authenticated": authenticated, "username": CONSOLE_USERNAME if authenticated else None})
             logging_in = write and parsed.path == "/api/login"
             if not logging_in and not authenticated:
                 return self._json(401, {"error": "console_login_required"})
@@ -99,7 +99,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     if token is None:
                         return self._json(401, {"error": "console_credentials_invalid"})
                     self.server.auth.logout(self.headers.get("Cookie"))
-                    return self._json(200, {"authenticated": True, "username": "admin"},
+                    return self._json(200, {"authenticated": True, "username": CONSOLE_USERNAME},
                                       {"Set-Cookie": self.server.auth.cookie(token)})
                 if parsed.path == "/api/logout" and not payload:
                     self.server.auth.logout(self.headers.get("Cookie"))

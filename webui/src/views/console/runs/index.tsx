@@ -4,7 +4,7 @@ import { useOutletContext } from "react-router-dom";
 import type { ConsoleLocale } from "@/layouts/console/locale";
 import { useApi } from "@/api/use-api";
 import { useConsole } from "@/api/use-console";
-import { errorMessage, type JobRequest, type Page, type Run, type Settings } from "@/api/console";
+import { errorMessage, runLogState, type JobRequest, type Page, type Run, type Settings } from "@/api/console";
 import { runStatusTagColors, statusName, timestamp } from "@/api/presentation";
 import ModulePage from "../components/module-page";
 import { JobPanel } from "../components/job-panel";
@@ -27,14 +27,12 @@ export default function RunsPage() {
   const [pageSize, setPageSize] = useState(10);
   const runs = useApi<Page<Run>>(`/api/runs?page=${historyPage}&page_size=${pageSize}`);
   const settings = useApi<Settings>("/api/settings");
-  const latestJob = jobs.data?.items[0];
-  const activeJob = events.connected && !jobs.error && jobs.data?.busy && latestJob?.request.kind !== "submit"
-    && ["running", "stopping"].includes(latestJob?.status ?? "") ? latestJob : undefined;
-  const logJob = activeJob || (latestJob?.request.kind !== "submit" && ["failed", "needs_attention"].includes(latestJob?.status ?? "") ? latestJob : undefined);
+  const { activeJob, logJob, logsOpen } = runLogState(
+    jobs.data, events.connected && !jobs.error, awaitingJobId, panel?.view === "logs" ? panel.jobId : undefined,
+  );
   const displayedRuns = runs.data?.items.map(run => activeJob?.run_id === run.run_id
     ? { ...run, status: activeJob.status } : run);
-  const panelOpen = panel?.view === "details" || (panel?.view === "logs" &&
-    (panel.jobId === awaitingJobId || panel.jobId === logJob?.id));
+  const panelOpen = panel?.view === "details" || logsOpen;
   const startWithLogs = async (request: JobRequest) => {
     const jobId = await start(request);
     if (jobId) setPanel({ view: "logs", jobId });

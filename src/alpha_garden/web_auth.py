@@ -5,6 +5,7 @@ import time
 from http.cookies import CookieError, SimpleCookie
 
 
+CONSOLE_USERNAME = "admin"
 COOKIE_NAME = "alpha_garden_session"
 SESSION_SECONDS = 12 * 60 * 60
 
@@ -17,7 +18,7 @@ class ConsoleAuth:
     def login(self, username, password):
         if not isinstance(username, str) or not isinstance(password, str):
             return None
-        if not (secrets.compare_digest(username.encode(), b"admin")
+        if not (secrets.compare_digest(username.encode(), CONSOLE_USERNAME.encode())
                 and secrets.compare_digest(password.encode(), b"123123")):
             return None
         token = secrets.token_urlsafe(32)

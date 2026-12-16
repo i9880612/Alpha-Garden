@@ -58,6 +58,7 @@ const templates: [RegExp, string][] = [
   [/^请求暂未成功（(.+)），([\d.]+) 秒后重试$/, "Request unsuccessful ($1); retrying in $2 seconds"],
   [/^请求退避等待中，剩余 ([\d.]+) 秒；不会提前重发。$/, "Request backoff: $1 seconds remaining; no early resend."],
   [/^发送回测遇到429限流，冷却([\d.]+)秒；重试(\d+\/\d+)，继续收取在途结果$/, "Backtest request rate limited (429); cooling down for $1 seconds; retry $2; continuing to collect in-flight results"],
+  [/^本账号本次规划暂无可提交候选。相关性证据不足 (\d+) 条，明确冲突 (\d+) 条。$/, "No eligible submissions for this account. Insufficient correlation data for $1 candidates, confirmed conflicts for $2."],
   [/^自动正式提交：(.+)$/, "Automatic formal submission: $1"],
   [/^正式提交：本次处理 (\d+) 条（含待恢复项）$/, "Formal submission: processing $1 candidates (including resumable items)"],
   [/^正式提交：本次候选 (\d+) 条（含待恢复项），成功提交 (\d+) 条后停止；检查失败跳过，原已提交的同步不计入数量。$/, "Formal submission: $1 candidates (including resumable items); stop after $2 successful submissions; skip failed checks; syncing previously submitted formulas does not count."],

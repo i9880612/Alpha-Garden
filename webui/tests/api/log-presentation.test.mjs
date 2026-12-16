@@ -2,6 +2,12 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { presentLog } from "../../src/api/log-presentation.ts";
 
+test("empty plan distinguishes missing evidence from confirmed correlation conflicts", () => {
+  const log = "本账号本次规划暂无可提交候选。相关性证据不足 2 条，明确冲突 1 条。";
+  assert.match(presentLog(log, false).text, /Insufficient correlation data for 2 candidates, confirmed conflicts for 1/);
+  assert.equal(presentLog(log, true).text, log);
+});
+
 test("backtest results switch languages without changing grades, IDs or metrics", () => {
   const raw = "[通过]   [SPECTACULAR] 第12轮 041/100 [变异]   Demo041    S  2.64 F  3.68 T 10.9%";
   const english = presentLog(raw, false);

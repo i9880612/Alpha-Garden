@@ -58,6 +58,29 @@ export interface Job {
 }
 export interface Jobs { items: Job[]; busy: boolean }
 
+export type JobReceipt = { id: string; sessionToken: string };
+export type PendingRequest = { body: string; id: string };
+
+export function awaitingReceipt(receipt: JobReceipt | null, token: string | undefined, jobs: Jobs | null) {
+  if (!receipt || (token !== undefined && receipt.sessionToken !== token)) return null;
+  return jobs?.items.some(job => job.id === receipt.id) ? null : receipt;
+}
+
+export function requestIdentity(previous: PendingRequest | null, body: string, jobs: Jobs | null) {
+  // Only a retry of an unacknowledged request may reuse its idempotency key.
+  if (previous?.body === body && !jobs?.items.some(job => job.request_id === previous.id)) return previous;
+  return { body, id: crypto.randomUUID() };
+}
+
+export function runLogState(jobs: Jobs | null, connected: boolean, awaitingId: string | null, openedId?: string) {
+  const latest = jobs?.items[0];
+  const run = latest?.request.kind === "submit" ? undefined : latest;
+  const activeJob = connected && jobs?.busy && run && ["running", "stopping"].includes(run.status) ? run : undefined;
+  const logJob = activeJob ?? (run && ["failed", "needs_attention"].includes(run.status) ? run : undefined);
+  const logsOpen = !!openedId && (openedId === awaitingId || openedId === logJob?.id);
+  return { activeJob, logJob, logsOpen };
+}
+
 export async function getJson<T>(path: string, signal: AbortSignal): Promise<T> {
   const response = await fetch(path, { signal: AbortSignal.any([signal, AbortSignal.timeout(15000)]), cache: "no-store" });
   const value = await response.json();
