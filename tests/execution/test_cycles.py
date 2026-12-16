@@ -1824,7 +1824,7 @@ class AutomatedCyclePlanningTests(unittest.TestCase):
         self.assertTrue(repair_families)
         self.assertTrue(repair_families <= {"self_correlation_shared_field_replacement", "self_correlation_shared_field_operator_replacement"})
 
-    def test_submitted_parent_without_failed_check_uses_ordinary_quota_and_recovers(self):
+    def test_submitted_parent_without_companion_releases_micro_edits_and_recovers(self):
         formula = "rank(ts_rank(close,22)+ts_zscore(open,66))"
         parent_id = self._signal_seed(formula, sharpe_status="PASS", fitness_status="PASS")
         with open_database(self.database_path) as connection:
@@ -1835,10 +1835,8 @@ class AutomatedCyclePlanningTests(unittest.TestCase):
         plan = plan_automated_cycle(self.database_path, run_id=run_id,
                                    created_at="2026-08-30T00:04:00+08:00")
         allocations = plan.planned_source_allocation.signal_improvements
-        self.assertEqual(len(allocations), 2)
-        self.assertTrue(all(a.candidate_family not in SELF_CORRELATION_REPAIR_FAMILIES for a in allocations))
-        self.assertTrue(all(a.parent_task_id == parent_id for a in allocations))
-        self.assertFalse(any(a.candidate_family == SELF_CORRELATION_REPAIR for a in allocations))
+        self.assertFalse(allocations)
+        self.assertEqual(plan.exploration_backtest_count, 4)
         recovered = plan_automated_cycle(self.database_path, run_id=run_id,
                                         created_at="2026-08-30T00:05:00+08:00")
         self.assertTrue(recovered.recovered)

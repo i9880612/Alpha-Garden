@@ -597,8 +597,10 @@ def _target_request_blocked(
     return False
 
 
-def allowed_quality_families(grade: str | None) -> tuple[str, ...]:
-    """Shared by generation and allocation. SC slots have their own allowed actions."""
+def allowed_quality_families(grade: str | None, *, is_submitted: bool = False) -> tuple[str, ...]:
+    """Only an independently screened companion can change an already submitted signal here."""
+    if is_submitted:
+        return COMBO_ENHANCEMENT_FAMILIES
     if grade is None or grade in FINE_TUNING_MINIMUM_GRADES:
         return QUALIFIED_QUALITY_FAMILIES
     return tuple(f for f in QUALIFIED_QUALITY_FAMILIES if f not in QUALIFIED_FINE_TUNING_FAMILIES)
@@ -609,7 +611,7 @@ def _candidate_families_for_target(
     source: SignalImprovementSource,
 ) -> tuple[str, ...]:
     if source.stage == QUALIFIED_EVOLUTION_STAGE:
-        allowed = allowed_quality_families(source.grade)
+        allowed = allowed_quality_families(source.grade, is_submitted=source.is_submitted)
         return tuple(item.family for item in source.family_capacities if item.family in allowed)
     source_families = tuple(item.family for item in source.family_capacities
                             if (item.family not in SELF_CORRELATION_REPAIR_FAMILIES

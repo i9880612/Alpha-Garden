@@ -364,6 +364,9 @@ def plan_automated_cycle(
                   f"{sum(map(len, enhancement_leaves.values()))} 个低相关补充信号"
                   f"（其中谱系合并 {enhancement.merges} 个）；"
                   f"跳过 {enhancement.skipped_as_duplicates} 个预计与其他谱系重复的组合")
+        submitted_parent_ids = frozenset(
+            pid for pid in eligible_parent_task_ids if submitted_seed(completed_by_task_id[pid], submitted_alphas)
+        )
         improvement_pools = build_improvement_candidate_pools(
             catalog,
             settings_policy,
@@ -376,6 +379,7 @@ def plan_automated_cycle(
             field_relatives=field_relatives,
             field_profiles=enabled_profiles[0] if enabled_profiles is not None else None,
             enhancement_leaves=enhancement_leaves,
+            submitted_parent_ids=submitted_parent_ids,
             group_candidates=groups,
             reserved_tasks=reserved_tasks,
             self_correlation_references=sc_references,
@@ -414,9 +418,7 @@ def plan_automated_cycle(
                         branch_task_id=branch.task_id,
                         stage=stage,
                         parent_remaining_attempts=branch.remaining_attempts,
-                        is_submitted=submitted_seed(
-                            completed_by_task_id[branch.task_id], submitted_alphas,
-                        ),
+                        is_submitted=branch.task_id in submitted_parent_ids,
                         self_correlation=sc_by_parent.get(branch.task_id),
                         quality_budget_key=(quality_allowances[branch.task_id].root_task_id, branch.settings_key)
                             if branch.task_id in quality_allowances else None,

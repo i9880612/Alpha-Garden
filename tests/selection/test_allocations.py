@@ -79,15 +79,15 @@ class BacktestSourceAllocationTests(unittest.TestCase):
         self.assertEqual(result.exploration_count, 1)
         self.assertEqual([item.candidate_family for item in result.signal_improvements], [COMBO_ENHANCEMENT] * 2)
 
-    def test_submitted_self_reference_without_sc_uses_only_ordinary_slots(self):
+    def test_submitted_self_reference_without_sc_skips_ordinary_window_edits(self):
         source = self._source("root", "parent", 3, is_submitted=True, self_correlation=None,
             stage=QUALIFIED_EVOLUTION_STAGE, families=QUALIFIED_EVOLUTION_FAMILIES,
             family_counts={SELF_CORRELATION_HALF_FAMILIES[0]: 2, SINGLE_WINDOW_MUTATION: 1})
         result = self._allocate(requested_count=4, minimum_exploration_count=2,
             sources=(source,), settings=(self._settings("parent", risk=None),),
             targets=(self._branch_targets("parent", ()),))
-        self.assertEqual([a.candidate_family for a in result.signal_improvements], [SINGLE_WINDOW_MUTATION])
-        self.assertEqual(result.exploration_count, 3)
+        self.assertFalse(result.signal_improvements)
+        self.assertEqual(result.exploration_count, 4)
 
     def test_unfinished_sc_trials_do_not_block_other_parents_after_sc_reserve_is_used(self):
         waiting = self._source("root-a", "waiting", 5, self_correlation=0.9,
