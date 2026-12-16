@@ -30,6 +30,7 @@ from execution.cycle_candidates import (
     supported_formula_identities,
 )
 from execution.seeds import load_signal_frontiers
+from execution.retirement import load_retirement
 from execution.quality_research import load_quality_budgets
 from execution.signal_duplicates import load_ordinary_signal_duplicates
 from execution.self_correlation import load_self_correlation_references, load_action_check_evidence
@@ -231,7 +232,8 @@ def plan_automated_cycle(
             snapshot.task.task_id: snapshot for snapshot in completed
         }
         evidence = build_learning_evidence(completed)
-        frontiers = load_signal_frontiers(connection, optimization_only=run.optimization_only)
+        retirement = load_retirement(connection)
+        frontiers = load_signal_frontiers(connection, optimization_only=run.optimization_only, retirement=retirement)
         parent_task_ids = tuple(
             branch.task_id
             for frontier in frontiers.records
@@ -268,7 +270,7 @@ def plan_automated_cycle(
         direction_candidates = () if run.optimization_only else build_direction_candidates(
             catalog,
             settings_policy,
-            completed=completed,
+            completed=tuple(s for s in completed if s.task.task_id not in retirement.task_ids),
             mutations=planning_mutations,
             reserved_tasks=reserved_tasks,
             excluded_formula_fingerprints=(
@@ -349,12 +351,13 @@ def plan_automated_cycle(
             and quality_parent_eligible(record, explicit_by_task.get(record.task_id))
         ))
         quality_allowances = load_quality_budgets(connection,
-            tuple(completed_by_task_id[task] for task in eligible_parent_task_ids), mutations=planning_mutations)
+            tuple(completed_by_task_id[task] for task in eligible_parent_task_ids),
+            mutations=planning_mutations, retirement=retirement)
         enhancement = load_combo_enhancement_leaves(
             connection, catalog, account_scope=run.account_scope,
             parents=tuple(completed_by_task_id[record.parent_task_id] for record in improvement_stages.records
                           if record.stage == QUALIFIED_EVOLUTION_STAGE),
-            mutations=planning_mutations,
+            mutations=planning_mutations, retirement=retirement,
         )
         enhancement_leaves = enhancement.leaves
         merge_leaf_ids = frozenset(leaf.leaf_id for leaves in enhancement_leaves.values()
@@ -491,7 +494,7 @@ def plan_automated_cycle(
             direction_candidates=direction_candidates,
             idea_pool=idea_pool,
             idea_percent=idea_percent,
-            combo_pool=load_combo_pool(connection, account_scope=run.account_scope)
+            combo_pool=load_combo_pool(connection, account_scope=run.account_scope, retirement=retirement)
             if idea_pool is not None else None,
         )
         selected_candidates = candidate_plan.candidates

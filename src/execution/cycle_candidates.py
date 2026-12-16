@@ -260,6 +260,8 @@ def build_improvement_candidate_pools(
     tasks_by_id = {task.task_id: task for task in reserved_tasks}
     pools: list[ImprovementCandidatePool] = []
     for parent_task_id in sorted(eligible_parent_task_ids):
+        if parent_task_id in submitted_parent_ids:
+            continue
         stage = stages_by_parent[parent_task_id].stage
         parent = completed_by_task_id.get(parent_task_id)
         if parent is None or parent.result is None:
@@ -291,7 +293,6 @@ def build_improvement_candidate_pools(
         blocked_by_family: Counter[str] = Counter()
         consumed_by_family: Counter[str] = Counter()
         attempted_by_family: Counter[str] = Counter()
-        submitted = stage == QUALIFIED_EVOLUTION_STAGE and parent_task_id in submitted_parent_ids
         sc_reference = references_by_parent.get(parent_task_id)
         sc_families = allowed_self_correlation_families(
             sc_reference.correlation if sc_reference is not None else None,
@@ -300,7 +301,7 @@ def build_improvement_candidate_pools(
         edit_families = INTERNAL_EDIT_FAMILIES
         windows = stage == LOCAL_POLISHING_STAGE
         if stage == QUALIFIED_EVOLUTION_STAGE:
-            allowed = (*allowed_quality_families(parent.result.grade, is_submitted=submitted), *sc_families)
+            allowed = (*allowed_quality_families(parent.result.grade), *sc_families)
             families = tuple(f for f in families if f in allowed)
             edit_families = tuple(f for f in edit_families if f in allowed)
             windows = any(f in allowed for f in POLISHING_FAMILIES)
@@ -324,7 +325,7 @@ def build_improvement_candidate_pools(
         if stage == QUALIFIED_EVOLUTION_STAGE and enhancement_leaves:
             # Proven independent companions come first, best expected gain first.
             leaves = chain(enhancement_leaves.get(parent_task_id, ()), leaves)
-        if (not submitted and diagnosis is not None and diagnosis.problem == HIGH_TURNOVER
+        if (diagnosis is not None and diagnosis.problem == HIGH_TURNOVER
                 and parent.result.turnover > HIGH_TURNOVER_LEVEL):
             # Only a parent that trades too much climbs the decay ladder: at 17-22%
             # turnover 11 ladder children lost or kept Fitness, none gained (2026-10-22).

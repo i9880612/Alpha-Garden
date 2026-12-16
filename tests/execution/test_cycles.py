@@ -1768,20 +1768,7 @@ class AutomatedCyclePlanningTests(unittest.TestCase):
                 outcome="qualified", frontier_advanced=True, observed_at="2026-08-30T00:06:00+08:00")
         reference_formula = render_formula(parse_formula(parent.task.formula).expression.arguments[0].value)
         self._record_submitted_alpha(reference_formula, observed_at="2026-08-30T00:06:00+08:00", settings=self.settings, sharpe=2.0)
-        # Submitted and unsubmitted research share the same frozen batch and parent budget.
-        with open_database(self.database_path) as connection:
-            snapshot = get_backtest_task(connection, parent_id)
-            record_platform_submitted_alphas(connection, (PlatformSubmittedAlphaRecord(
-                account_scope=snapshot.task.account_scope,
-                platform_alpha_id=snapshot.task.platform_alpha_id,
-                formula=snapshot.task.formula, status="ACTIVE",
-                date_submitted="2026-08-30T00:06:00+08:00", hidden=False,
-                raw_payload={"settings": self.settings, "id": snapshot.task.platform_alpha_id,
-                             "status": "ACTIVE", "hidden": False,
-                             "dateSubmitted": "2026-08-30T00:06:00+08:00",
-                             "regular": {"code": snapshot.task.formula}},
-                observed_at="2026-08-30T00:06:00+08:00",
-            ),))
+        # A failed SC check permits repair while the parent has not been submitted.
         self._record_formal_attempt(task_id=parent_id, run_id=run_id, family_root_task_id=parent_id,
             observed_at="2026-08-30T00:07:00+08:00",
             checks={name: "FAIL" if name == "SELF_CORRELATION" else "PASS" for name in STANDARD_REGULAR_CHECK_NAMES},

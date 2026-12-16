@@ -1698,15 +1698,20 @@ class SubmissionQueueRunnerTests(unittest.TestCase):
                              "created")
 
     def test_submit_still_reconciles_unknown_manual_post_without_reposting(self):
-        _, formulas = self._completed_run(("rank(close)",))
+        from execution.retirement import load_retirement
+        tasks, formulas = self._completed_run(("rank(close)",))
         time = FakeTime("2026-09-04T01:00:00+00:00")
         first = self._submit(SubmissionClient(formulas, unknown_post_ids=frozenset({"alpha-1"})), time)
         self.assertEqual(first.unresolved_count, 1)
+        with open_database(self.database_path) as c:
+            self.assertNotIn(tasks[0], load_retirement(c).task_ids)
         second_client = SubmissionClient(formulas, existing_active_ids=frozenset({"alpha-1"}))
         second = self._submit(second_client, time)
         self.assertTrue(second.completed)
         self.assertEqual(second_client.posted_ids, [])
         self.assertNotIn("check", {name for name, _ in second_client.calls})
+        with open_database(self.database_path) as c:
+            self.assertIn(tasks[0], load_retirement(c).task_ids)
 
     def test_submit_keeps_unowned_pending_backtest_blocking_before_login(self):
         _, formulas = self._completed_run(("rank(close)",))

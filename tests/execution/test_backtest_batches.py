@@ -336,6 +336,27 @@ class AutomatedBacktestBatchPreparationTests(unittest.TestCase):
 
         self.assertEqual(self._task_count(), 0)
 
+    def test_a_submission_between_planning_and_freeze_rejects_retired_combo_input_atomically(self):
+        from generation.ideas import COMBO_TEMPLATE_ID, IdeaVariant
+        from persistence.submissions import PlatformSubmittedAlphaRecord, record_platform_submitted_alphas
+
+        self._signal_seed("group-account")
+        run_id = self._start_automated_run(max_backtests=2, backtest_count=2)
+        candidate = self._candidate("rank(open)+rank(close)")
+        idea = IdeaVariant(COMBO_TEMPLATE_ID, "combo", "example", ("open", "close"), None, candidate.expression)
+        at = "2026-08-30T00:03:00+08:00"
+        with open_database(self.database_path) as c:
+            record_platform_submitted_alphas(c, (PlatformSubmittedAlphaRecord(
+                "group-account", "alpha-parent", "rank(close)", "ACTIVE", at, False,
+                {"id": "alpha-parent", "status": "ACTIVE", "dateSubmitted": at,
+                 "hidden": False, "regular": {"code": "rank(close)"}}, at),))
+        with self.assertRaisesRegex(ValueError, "backtest_combination_source_retired"):
+            prepare_automated_candidate_backtest_batch(
+                self.database_path, run_id=run_id, created_at=at,
+                candidates=(AutomatedCandidateBacktest(self._candidate("rank(volume)"), self.settings),
+                            AutomatedCandidateBacktest(candidate, self.settings, idea=idea)))
+        self.assertEqual(self._task_count(), 1)
+
     def test_automated_mutation_batch_saves_only_submitted_lineage_facts(self) -> None:
         parent = self._signal_seed("group-account")
         run_id = self._start_automated_run(max_backtests=1, backtest_count=1)

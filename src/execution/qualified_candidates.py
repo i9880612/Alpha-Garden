@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from datetime import UTC, datetime
 
 from execution.progress import LOGGER_NAME
-from execution.quality_research import load_quality_budgets
+from execution.quality_research import load_quality_usage
 
 from learning.evidence import LearningEvidenceSet
 from learning.quality import qualified_order_key
@@ -224,7 +224,7 @@ def _plan_submission_opportunities(
     decisions = {r.task_id: r for r in assess_qualified_evolution(
         checked, mutations, list_started_backtest_task_ids(connection), series,
         correlations=correlations, references=references, archived_at=archived, checked_at=checked_at,
-        quality_remaining={task: budget.unspent for task, budget in load_quality_budgets(
+        quality_remaining={task: budget.unspent for task, budget in load_quality_usage(
             connection, checked, mutations=mutations).items()})}
     def available_for_check(snapshot):
         task = snapshot.task
@@ -339,7 +339,7 @@ def load_qualified_evolution(
         list_started_backtest_task_ids(connection) - excluded_task_ids,
         series, references=references, correlations=_shared_correlations(series),
         checked_at=checked_at, archived_at={r.task_id: r.archived_at for r in list_qualified_alpha_archive(connection)},
-        quality_remaining={task: budget.unspent for task, budget in load_quality_budgets(
+        quality_remaining={task: budget.unspent for task, budget in load_quality_usage(
             connection, checked, mutations=mutations).items()},
     )
     return tuple(record for record in decisions if record.task_id in eligible)

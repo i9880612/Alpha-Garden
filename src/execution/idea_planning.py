@@ -7,6 +7,7 @@ from pathlib import Path
 
 from evaluation.yearly import assess_yearly_stability
 from execution.progress import phase
+from execution.retirement import ResearchRetirement, load_retirement
 from persistence.platform_retries import BACKTEST_ATTEMPTED_SQL
 from learning.pnl import pnl_increments
 from generation.catalog import GenerationCatalog
@@ -106,6 +107,7 @@ def load_combo_pool(
     connection: sqlite3.Connection,
     *,
     account_scope: str,
+    retirement: ResearchRetirement | None = None,
 ) -> ComboPool:
     """Load eligible parents and recover attempted pairs from this account's template history."""
     rows = connection.execute(
@@ -136,6 +138,7 @@ def load_combo_pool(
         )
         if record.points
     }
+    retired = (retirement or load_retirement(connection)).combo_task_ids
     parents = []
     by_expression: dict[Expression, ComboParent | None] = {}
     for task_id, template_id, family, field_ids_json, hypothesis, formula, alpha_id, sharpe in rows:
@@ -158,7 +161,7 @@ def load_combo_pool(
         # cannot identify which backtest supplied the signal.
         by_expression[expression] = parent if expression not in by_expression else None
         stability = assess_yearly_stability(yearly_by_task.get(task_id), overall_sharpe=sharpe)
-        if stability is None or stability.companion_stable:
+        if task_id not in retired and (stability is None or stability.companion_stable):
             parents.append(parent)
 
     tried = []

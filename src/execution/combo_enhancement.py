@@ -31,6 +31,7 @@ from collections import Counter, defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
+from execution.retirement import ResearchRetirement, load_retirement
 from learning.pnl import pnl_increments
 from evaluation.yearly import assess_yearly_stability
 from generation.catalog import GenerationCatalog
@@ -93,9 +94,12 @@ def load_combo_enhancement_leaves(
     account_scope: str,
     parents: tuple[BacktestSnapshot, ...],
     mutations: tuple[BacktestMutationRecord, ...],
+    retirement: ResearchRetirement | None = None,
 ) -> ComboEnhancementPlan:
     """Leaves per parent task id; parents nearest a higher grade (highest Fitness) pick first."""
-    parents = tuple(p for p in parents if p.result is not None and p.task.platform_alpha_id)
+    retired = (retirement or load_retirement(connection)).combo_task_ids
+    parents = tuple(p for p in parents if p.result is not None and p.task.platform_alpha_id
+                    and p.task.task_id not in retired)
     if not parents:
         return ComboEnhancementPlan({})
     used_by_term: dict[str, set[str]] = defaultdict(set)
@@ -108,9 +112,9 @@ def load_combo_enhancement_leaves(
         term = added_companion_term(before, after)
         if term is not None:
             used_by_term[term].add(parent_id)
-    companions = _companions(connection, account_scope, used_by_term)
+    companions = _companions(connection, account_scope, used_by_term, retired)
     lineage = _lineage_roots(mutations)
-    merge_sources, lineage_peaks = _merge_sources(connection, account_scope, lineage)
+    merge_sources, lineage_peaks = _merge_sources(connection, account_scope, lineage, retired)
     if not companions and not merge_sources:
         return ComboEnhancementPlan({})
     parent_pnl = _daily_series(connection, account_scope,
@@ -303,7 +307,7 @@ def _reference_curves(connection: sqlite3.Connection, account_scope: str, lineag
     return curves
 
 
-def _merge_sources(connection: sqlite3.Connection, account_scope: str, lineage
+def _merge_sources(connection: sqlite3.Connection, account_scope: str, lineage, retired: frozenset[str]
                    ) -> tuple[dict[str, tuple[EnhancementSignal, str]], dict[str, str]]:
     """Qualified GOOD-or-better alphas that are not submitted: alpha id -> (signal, lineage root),
     plus each lineage's best such alpha (root -> alpha id)."""
@@ -320,7 +324,7 @@ def _merge_sources(connection: sqlite3.Connection, account_scope: str, lineage
                FROM backtest_tasks t JOIN backtest_results r ON r.task_id = t.task_id
                WHERE t.task_id = ? AND t.account_scope = ?""",
             (record.task_id, account_scope)).fetchone()
-        if (row is not None and row[2] and row[2] not in submitted
+        if (row is not None and row[0] not in retired and row[2] and row[2] not in submitted
                 and (row[7] or "").upper() in MERGE_GRADES and None not in row[3:7]):
             rows.append(row)
     yearly_by_task = list_backtest_yearly_stats(connection, task_ids=frozenset(row[0] for row in rows))
@@ -366,7 +370,7 @@ def _companion_parents(signal: EnhancementSignal, used_by_term: Mapping[str, set
 
 
 def _companions(
-    connection: sqlite3.Connection, account_scope: str, used_by_term: Mapping[str, set[str]],
+    connection: sqlite3.Connection, account_scope: str, used_by_term: Mapping[str, set[str]], retired: frozenset[str],
 ) -> tuple[EnhancementSignal, ...]:
     rows = connection.execute(
         """SELECT t.task_id, t.formula, t.platform_alpha_id, r.sharpe, r.fitness, r.returns, r.turnover
@@ -387,6 +391,8 @@ def _companions(
     leaders: list[EnhancementSignal] = []
     available: list[EnhancementSignal] = []
     for task_id, formula, alpha_id, sharpe, fitness, returns, turnover in rows:
+        if task_id in retired:
+            continue
         stability = assess_yearly_stability(yearly_by_task.get(task_id), overall_sharpe=sharpe)
         if stability is not None and not stability.companion_stable:
             continue

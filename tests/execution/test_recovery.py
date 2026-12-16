@@ -266,14 +266,7 @@ def test_measured_repair_gets_existing_research_budget_without_new_seed_or_submi
             settings=fixture.settings,
             sharpe=1.5,
         )
-        with open_database(fixture.database_path) as connection:
-            original = get_backtest_task(connection, parent.task.task_id)
-        fixture._record_submitted_alpha(
-            parent_formula, settings=fixture.settings,
-            observed_at="2026-08-30T00:06:00+08:00",
-            alpha_id=original.task.platform_alpha_id,
-            sharpe=original.result.sharpe,
-        )
+        # The conflict reference was submitted; the family under repair was not.
         fixture._record_formal_attempt(
             task_id=parent.task.task_id,
             run_id=run_id,

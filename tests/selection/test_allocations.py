@@ -53,7 +53,7 @@ class BacktestSourceAllocationTests(unittest.TestCase):
         from learning.quality import QUALITY_IMPROVEMENT
         parents = (("root-a", "a1"), ("root-a", "a2"), ("root-b", "b1"))
         sources = tuple(replace(self._source(root, parent, 5, stage=QUALIFIED_EVOLUTION_STAGE,
-            families=QUALIFIED_EVOLUTION_FAMILIES, is_submitted=root == "root-b"),
+            families=QUALIFIED_EVOLUTION_FAMILIES),
             quality_budget_key=(root, "settings-own"), quality_remaining=1 if root == "root-a" else 80)
             for root, parent in parents)
         target = replace(self._target(None), objective=QUALITY_IMPROVEMENT, gap_state="quality_objective")
@@ -93,65 +93,54 @@ class BacktestSourceAllocationTests(unittest.TestCase):
         waiting = self._source("root-a", "waiting", 5, self_correlation=0.9,
             stage=QUALIFIED_EVOLUTION_STAGE, families=QUALIFIED_EVOLUTION_FAMILIES,
             family_counts={SELF_CORRELATION_RESEARCH_FAMILIES[0]: 2, SINGLE_WINDOW_MUTATION: 3})
-        submitted = self._source("root-b", "submitted", 4, is_submitted=True)
+        other = self._source("root-b", "other", 4)
         result = self._allocate(
             requested_count=4, minimum_exploration_count=1, self_correlation_percent=25,
-            sources=(waiting, submitted),
-            settings=tuple(self._settings(parent, risk=None) for parent in ("waiting", "submitted")),
+            sources=(waiting, other),
+            settings=tuple(self._settings(parent, risk=None) for parent in ("waiting", "other")),
             targets=(self._branch_targets("waiting", (self._target("SELF_CORRELATION"),)),
-                     self._branch_targets("submitted", (self._target("LOW_SHARPE"),))),
+                     self._branch_targets("other", (self._target("LOW_SHARPE"),))),
         )
         self.assertEqual(result.exploration_count, 1)
         self.assertEqual([a.parent_task_id for a in result.signal_improvements],
-                         ["waiting", "submitted", "submitted"])
+                         ["waiting", "other", "other"])
         self.assertEqual(sum(a.candidate_family in SELF_CORRELATION_RESEARCH_FAMILIES
                              for a in result.signal_improvements), 1)
 
-    def test_ordinary_slots_exhaust_unsubmitted_capacity_before_submitted_fallback(self):
-        for shared_root in (False, True):
-            for capacity, budget, expected_unsubmitted in ((4, 20, 4), (1, 20, 1), (4, 1, 1), (0, 20, 0)):
-                with self.subTest(shared_root=shared_root, capacity=capacity, budget=budget):
-                    sources = (
-                        self._source("submitted-root", "submitted", 6, is_submitted=True),
-                        self._source("submitted-root" if shared_root else "other-root",
-                                     "unsubmitted", capacity, remaining_attempts=budget),
-                    )
-                    result = self._allocate(requested_count=5, minimum_exploration_count=1,
-                        sources=sources,
-                        settings=tuple(self._settings(s.branch_task_id, risk=None) for s in sources),
-                        targets=tuple(self._branch_targets(s.branch_task_id, (self._target("LOW_FITNESS"),)) for s in sources))
-                    self.assertEqual([a.parent_task_id for a in result.signal_improvements],
-                        ["unsubmitted"] * expected_unsubmitted + ["submitted"] * (4 - expected_unsubmitted))
-                    self.assertEqual(result.exploration_count, 1)
+    def test_submitted_parents_cannot_absorb_leftovers_or_sc_reserves(self):
+        for capacity, budget, expected in ((4, 20, 4), (1, 20, 1), (4, 1, 1), (0, 20, 0)):
+            with self.subTest(capacity=capacity, budget=budget):
+                sources = (
+                    self._source("retired", "submitted", 6, is_submitted=True,
+                                 stage=QUALIFIED_EVOLUTION_STAGE, families=QUALIFIED_EVOLUTION_FAMILIES,
+                                 family_counts={SELF_CORRELATION_FIELD_REPLACEMENT: 3, SINGLE_WINDOW_MUTATION: 3}),
+                    self._source("active", "other", capacity, remaining_attempts=budget),
+                )
+                result = self._allocate(requested_count=5, minimum_exploration_count=1, sources=sources,
+                    settings=tuple(self._settings(s.branch_task_id, risk=None) for s in sources),
+                    targets=(self._branch_targets("submitted", ()),
+                             self._branch_targets("other", (self._target("LOW_FITNESS"),))))
+                self.assertEqual([a.parent_task_id for a in result.signal_improvements], ["other"] * expected)
+                self.assertEqual(result.exploration_count, 5 - expected)
 
-    def test_unsubmitted_priority_respects_qualified_lineage_cap(self):
+    def test_unused_qualified_capacity_and_unusable_targets_return_to_exploration(self):
         sources = (
-            self._source("submitted-root", "submitted", 5, is_submitted=True),
-            self._source("other-root", "unsubmitted", 5, stage=QUALIFIED_EVOLUTION_STAGE,
+            self._source("retired", "submitted", 5, is_submitted=True),
+            self._source("qualified-root", "qualified", 5, stage=QUALIFIED_EVOLUTION_STAGE,
                          families=(SINGLE_WINDOW_MUTATION,)),
+            self._source("other-root", "unusable", 3, family_counts={TEMPORAL_CHANGE_REFRAME: 3}),
         )
-        result = self._allocate(requested_count=5, minimum_exploration_count=1,
-            sources=sources, settings=tuple(self._settings(s.branch_task_id, risk=None) for s in sources),
+        result = self._allocate(requested_count=5, minimum_exploration_count=1, sources=sources,
+            settings=tuple(self._settings(s.branch_task_id, risk=None) for s in sources),
             targets=(self._branch_targets("submitted", (self._target("LOW_FITNESS"),)),
-                     self._branch_targets("unsubmitted", ())))
-        self.assertEqual([a.parent_task_id for a in result.signal_improvements],
-                         ["unsubmitted", "unsubmitted", "submitted", "submitted"])
+                     self._branch_targets("qualified", ()),
+                     self._branch_targets("unusable", (self._target("LOW_SUB_UNIVERSE_SHARPE"),))))
+        self.assertEqual([a.parent_task_id for a in result.signal_improvements], ["qualified"] * 2)
+        self.assertEqual(result.exploration_count, 3)
 
-    def test_unusable_target_families_do_not_block_submitted_fallback(self):
+    def test_active_parents_keep_sc_and_direction_reserves_intact(self):
         sources = (
-            self._source("submitted-root", "submitted", 2, is_submitted=True),
-            self._source("other-root", "unsubmitted", 3,
-                         family_counts={TEMPORAL_CHANGE_REFRAME: 3}),
-        )
-        result = self._allocate(requested_count=3, minimum_exploration_count=1,
-            sources=sources, settings=tuple(self._settings(s.branch_task_id, risk=None) for s in sources),
-            targets=(self._branch_targets("submitted", (self._target("LOW_FITNESS"),)),
-                     self._branch_targets("unsubmitted", (self._target("LOW_SUB_UNIVERSE_SHARPE"),))))
-        self.assertEqual([a.parent_task_id for a in result.signal_improvements], ["submitted"] * 2)
-
-    def test_unsubmitted_priority_leaves_sc_and_direction_reserves_intact(self):
-        sources = (
-            self._source("sc-root", "submitted", 8, is_submitted=True,
+            self._source("sc-root", "repair", 8,
                          stage=QUALIFIED_EVOLUTION_STAGE, families=QUALIFIED_EVOLUTION_FAMILIES,
                          family_counts={SELF_CORRELATION_FIELD_REPLACEMENT: 4, SINGLE_WINDOW_MUTATION: 4}),
             self._source("ordinary-root", "unsubmitted", 8),
@@ -160,7 +149,7 @@ class BacktestSourceAllocationTests(unittest.TestCase):
             direction_validation_count=1, direction_validation_percent=10,
             self_correlation_percent=20, sources=sources,
             settings=tuple(self._settings(s.branch_task_id, risk=None) for s in sources),
-            targets=(self._branch_targets("submitted", ()),
+            targets=(self._branch_targets("repair", ()),
                      self._branch_targets("unsubmitted", (self._target("LOW_FITNESS"),))))
         self.assertEqual([a.candidate_family for a in result.signal_improvements[:2]],
                          [SELF_CORRELATION_FIELD_REPLACEMENT] * 2)

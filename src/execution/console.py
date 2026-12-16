@@ -12,6 +12,7 @@ from execution.qualified_candidates import load_submittable_qualified_candidates
 from execution.console_settings import read_settings
 from execution.launch import run_resume_rejection
 from execution.seeds import load_signal_frontiers
+from execution.retirement import load_retirement
 from execution.submission_queue import list_ranked_submission_candidates, list_submission_candidates
 from generation.direction import DIRECTION_REVERSAL
 from generation.self_correlation import SELF_CORRELATION_REPAIR_FAMILIES
@@ -58,12 +59,14 @@ class ConsoleReader:
         mutations = list_backtest_mutations(connection, parent_task_ids=frozenset(row["task_id"] for row in rows))
         counts = count_parent_attempts(mutations, attempted_task_ids(
             connection, account, tuple(m.child_task_id for m in mutations)))
+        retired = load_retirement(connection).task_ids
         submitted_ids = {row["alpha_id"] for row in submitted_facts(connection, account)}
         for row in rows:
             action = row.pop("action")
             row["source"] = _source(action)
             row["attempts_used"] = counts[row["task_id"]]
-            row["attempts_remaining"] = max(0, PARENT_ATTEMPT_BUDGET - row["attempts_used"])
+            row["attempts_remaining"] = (0 if row["task_id"] in retired
+                                         else max(0, PARENT_ATTEMPT_BUDGET - row["attempts_used"]))
             row["detail_available"] = True
             assessment = _assess_check(row)
             if include_check_details:

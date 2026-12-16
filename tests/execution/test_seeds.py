@@ -176,7 +176,7 @@ class SignalSeedExecutionTests(unittest.TestCase):
                 "2026-09-09T00:00:00+00:00"),))
             self.assertEqual(load_signal_frontiers(connection, optimization_only=True).active_branch_task_ids, ())
 
-    def test_optimization_excludes_submitted_formula_without_retiring_normal_research(self):
+    def test_confirmed_submission_exits_both_research_modes(self):
         from tests.execution.test_qualified_archive import prepare_candidate, complete_candidate
 
         with open_database(self.database_path) as connection:
@@ -189,9 +189,10 @@ class SignalSeedExecutionTests(unittest.TestCase):
                  "dateSubmitted": "2026-09-01T00:00:00+00:00", "regular": {"code": parent.task.formula}},
                 "2026-09-09T00:00:00+00:00"),))
             self.assertEqual(load_signal_frontiers(connection, optimization_only=True).active_branch_task_ids, ())
-            self.assertEqual(load_signal_frontiers(connection).active_branch_task_ids, (parent.task.task_id,))
+            self.assertEqual(load_signal_frontiers(connection).active_branch_task_ids, ())
+            self.assertIn(parent.task.task_id, {s.root_task_id for s in list_signal_seeds(connection)})
 
-    def test_optimization_keeps_checked_descendant_of_submitted_higher_sharpe_parent(self):
+    def test_submitted_parent_retires_its_checked_descendants(self):
         from tests.execution.test_qualified_archive import prepare_candidate, complete_candidate
 
         with open_database(self.database_path) as connection:
@@ -204,11 +205,10 @@ class SignalSeedExecutionTests(unittest.TestCase):
                 {"id": parent.task.platform_alpha_id, "status": "ACTIVE", "hidden": False,
                  "dateSubmitted": "2026-09-01T00:00:00+00:00", "regular": {"code": parent.task.formula}},
                 "2026-09-09T00:00:00+00:00"),))
-            self.assertEqual(load_signal_frontiers(connection).active_branch_task_ids, (parent.task.task_id,))
+            self.assertEqual(load_signal_frontiers(connection).active_branch_task_ids, ())
             special = load_signal_frontiers(connection, optimization_only=True)
-            self.assertEqual(special.active_branch_task_ids, (child.task.task_id,))
-            self.assertEqual(special.records[0].branches[0].remaining_attempts, 20)
-            self.assertEqual(special.records[0].root_task_id, parent.task.task_id)
+            self.assertEqual(special.active_branch_task_ids, ())
+            self.assertEqual(synchronize_signal_seeds(connection), ())
 
     def test_optimization_does_not_replace_checked_parent_with_sc_failed_better_child(self):
         from tests.execution.test_qualified_archive import prepare_candidate, complete_candidate

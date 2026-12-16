@@ -11,11 +11,13 @@ from execution.runs import (
     remaining_automated_run_backtests,
 )
 from execution.seeds import load_signal_frontiers
+from execution.retirement import load_retirement
 from execution.quality_research import load_quality_budgets, reserve_quality_task
 from execution.cycle_schedule import scheduled_cycle_number
 from generation.candidate import FormulaCandidate
 from generation.direction import DIRECTION_REVERSAL, reverse_direction_candidate
-from generation.ideas import IdeaVariant
+from generation.combo_enhancement import COMBO_ENHANCEMENT
+from generation.ideas import COMBO_TEMPLATE_ID, IdeaVariant
 from generation.self_correlation import SELF_CORRELATION_REPAIR_FAMILIES
 from generation.parser import parse_formula
 from learning.direction import negative_direction_is_testable
@@ -124,8 +126,10 @@ def _prepare_automated_items(
             cycle_number = scheduled
         if cycle_number != scheduled:
             raise ValueError("automated_cycle_planning_state_changed")
+        retirement = load_retirement(connection)
         eligible_parent_ids = set(
-            load_signal_frontiers(connection, optimization_only=run.optimization_only).active_branch_task_ids
+            load_signal_frontiers(connection, optimization_only=run.optimization_only,
+                                  retirement=retirement).active_branch_task_ids
         )
         for item in items:
             if run.optimization_only and (
@@ -136,6 +140,9 @@ def _prepare_automated_items(
             settings = item.settings
             if not policy.allows(settings):
                 raise ValueError("automated_run_settings_not_allowed")
+            if (item.idea is not None and item.idea.template_id == COMBO_TEMPLATE_ID
+                    and retirement.blocks_combo(run.account_scope, item.formula)):
+                raise ValueError("backtest_combination_source_retired")
             parent = None
             if item.mutation is not None:
                 assert item.mutation.parent_task_id is not None
@@ -144,10 +151,8 @@ def _prepare_automated_items(
                     item.mutation.change is not None
                     and item.mutation.change.action == DIRECTION_REVERSAL
                 )
-                if (
-                    not is_direction
-                    and item.mutation.parent_task_id not in eligible_parent_ids
-                ):
+                if (item.mutation.parent_task_id in retirement.task_ids or
+                        (not is_direction and item.mutation.parent_task_id not in eligible_parent_ids)):
                     raise ValueError("backtest_mutation_parent_not_eligible")
                 parent = get_backtest_task(
                     connection,
@@ -169,6 +174,9 @@ def _prepare_automated_items(
                 )
                 if parent_settings != settings:
                     raise ValueError("backtest_mutation_settings_mismatch")
+                if (item.mutation.change.action == COMBO_ENHANCEMENT
+                        and retirement.blocks_combo(run.account_scope, item.formula, parent=parent.task.formula)):
+                    raise ValueError("backtest_combination_source_retired")
                 if is_direction:
                     expected = reverse_direction_candidate(
                         parse_formula(parent.task.formula).expression,
@@ -224,12 +232,12 @@ def _prepare_automated_items(
                 ))
             quality_root = item.quality_root_task_id
             if run.optimization_only and parent is not None and quality_root is None:
-                quality_root = load_quality_budgets(connection, (parent,))[parent.task.task_id].root_task_id
+                quality_root = load_quality_budgets(connection, (parent,), retirement=retirement)[parent.task.task_id].root_task_id
             if quality_root is not None:
                 if parent is None or item.mutation.change.conflict_reference_alpha_id is not None:
                     raise ValueError("quality_research_source_invalid")
                 reserve_quality_task(connection, parent=parent, child_task_id=snapshot.task.task_id,
-                                     root_task_id=quality_root)
+                                     root_task_id=quality_root, retirement=retirement)
             attach_backtest_to_automated_run(
                 connection,
                 AutomatedRunBacktestRecord(

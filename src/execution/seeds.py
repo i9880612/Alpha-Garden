@@ -4,6 +4,7 @@ import logging
 import sqlite3
 from datetime import datetime
 from execution.progress import LOGGER_NAME
+from execution.retirement import ResearchRetirement, load_retirement
 from execution.self_correlation import load_self_correlation_references
 from execution.qualified_candidates import load_frontier_priorities, load_qualified_evolution
 from generation.direction import DIRECTION_REVERSAL, reverse_direction_candidate
@@ -61,6 +62,7 @@ def synchronize_signal_seeds(
         mutation.child_task_id: mutation
         for mutation in list_backtest_mutations(connection)
     }
+    retirement = load_retirement(connection)
     seed_ids = {seed.root_task_id for seed in list_signal_seeds(connection)}
     required = None if requested is None else requested | {
         mutation.parent_task_id for child, mutation in mutation_children.items() if child in requested
@@ -70,12 +72,13 @@ def synchronize_signal_seeds(
     # blocks the rest (seed-to-seed overlap has no Sharpe exception).
     candidates = tuple(sorted(
         (snapshot for snapshot in _candidate_snapshots(snapshots, candidate_task_ids)
-         if snapshot.task.task_id not in seed_ids and assess_signal_seed(snapshot).eligible),
+         if snapshot.task.task_id not in seed_ids and snapshot.task.task_id not in retirement.task_ids
+         and assess_signal_seed(snapshot).eligible),
         key=lambda snapshot: (-abs(snapshot.result.sharpe), snapshot.task.task_id),
     ))
     if not candidates:
         return ()
-    comparison_ids = seed_ids | set(load_signal_frontiers(connection).active_branch_task_ids) if seed_ids else set()
+    comparison_ids = seed_ids | set(load_signal_frontiers(connection, retirement=retirement).active_branch_task_ids) if seed_ids else set()
     loaded_ids = {snapshot.task.task_id for snapshot in snapshots}
     if comparison_ids - loaded_ids:
         snapshots += list_completed_backtests(connection, task_ids=frozenset(comparison_ids - loaded_ids))
@@ -139,6 +142,7 @@ def synchronize_signal_seeds(
             blockers = blocking_seeds(snapshot, tuple(admitted_snapshots), correlations=correlations)
             replaceable = bool(blockers) and all(
                 blocker.task.task_id in (seed_ids | {record.root_task_id for record in created})
+                and blocker.task.task_id not in retirement.task_ids
                 and blocker.task.task_id not in parented
                 and blocker.task.task_id not in repair_roots
                 and not submitted_seed(blocker, references)
@@ -177,6 +181,7 @@ def load_signal_frontiers(
     *,
     excluded_task_ids: frozenset[str] = frozenset(),
     optimization_only: bool = False,
+    retirement: ResearchRetirement | None = None,
 ) -> SignalFrontierSet:
     """Research safe descendants of existing roots independently of new-seed admission."""
     if not isinstance(excluded_task_ids, frozenset) or any(
@@ -185,6 +190,7 @@ def load_signal_frontiers(
     ):
         raise ValueError("signal_frontier_excluded_tasks_invalid")
     mutations = list_backtest_mutations(connection)
+    retired = (retirement or load_retirement(connection)).task_ids
     roots = tuple(seed.root_task_id for seed in list_signal_seeds(connection))
     archived = frozenset(record.task_id for record in list_qualified_alpha_archive(connection))
     required = None
@@ -238,7 +244,7 @@ def load_signal_frontiers(
         archived_task_ids=archived,
     )
     if not optimization_only:
-        return frontiers
+        return SignalFrontierSet(tuple(f for f in frontiers.records if f.root_task_id not in retired))
     root_by_task = {task_id: frontier.root_task_id for frontier in frontiers.records
                     for task_id in frontier.qualified_task_ids}
     facts = {record.task_id: record for record in evidence.records}
@@ -253,7 +259,8 @@ def load_signal_frontiers(
     selected = []
     for decision in optimizable:
         task_id = decision.task_id
-        if task_id not in root_by_task:
+        # Keep the old roots in the comparison set. Retirement must not give a near-copy a new budget.
+        if task_id in retired or task_id not in root_by_task:
             continue
         fact = facts[task_id]
         branch = SignalFrontierBranch(

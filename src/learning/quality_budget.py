@@ -14,6 +14,7 @@ class QualityBudget:
     root_task_id: str
     attempted: int
     reserved: int
+    retired: bool = False
 
     @property
     def available(self) -> int:
@@ -21,7 +22,7 @@ class QualityBudget:
 
     @property
     def unspent(self) -> int:
-        return max(0, QUALITY_LINEAGE_ATTEMPT_BUDGET - self.attempted)
+        return 0 if self.retired else max(0, QUALITY_LINEAGE_ATTEMPT_BUDGET - self.attempted)
 
 
 def quality_budgets(

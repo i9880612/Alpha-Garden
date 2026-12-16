@@ -192,6 +192,7 @@ def allocate_backtest_sources(
         if not isinstance(value, str) or not value.strip():
             raise ValueError(error)
     _validate_sources(improvement_sources)
+    improvement_sources = tuple(source for source in improvement_sources if not source.is_submitted)
     if not isinstance(settings_evidence, ParentSettingsEvidenceSet):
         raise ValueError("source_allocation_evidence_invalid")
     if not isinstance(optimization_targets, ParentOptimizationTargetSet):
@@ -519,8 +520,7 @@ def _round_robin_roots(
         # Try a complete round at each priority. Only a real allocation can
         # prevent fallback, and a root gets at most one slot per round.
         before = len(selected)
-        for priority in ("sc", "unsubmitted", "submitted"):
-            repair = priority == "sc"
+        for repair in (True, False):
             if repair and sc_selected >= sc_capacity:
                 continue
             for root in roots:
@@ -529,8 +529,6 @@ def _round_robin_roots(
                     index = (branch_positions[root] + offset) % len(branches)
                     branch, targets = branches[index]
                     source = source_by_branch[branch]
-                    if not repair and source.is_submitted != (priority == "submitted"):
-                        continue
                     choice = next_choice(source, targets, repair=repair)
                     if choice is None:
                         continue
@@ -597,10 +595,8 @@ def _target_request_blocked(
     return False
 
 
-def allowed_quality_families(grade: str | None, *, is_submitted: bool = False) -> tuple[str, ...]:
-    """Only an independently screened companion can change an already submitted signal here."""
-    if is_submitted:
-        return COMBO_ENHANCEMENT_FAMILIES
+def allowed_quality_families(grade: str | None) -> tuple[str, ...]:
+    """Quality actions for active parents. SC repair has its own allocation."""
     if grade is None or grade in FINE_TUNING_MINIMUM_GRADES:
         return QUALIFIED_QUALITY_FAMILIES
     return tuple(f for f in QUALIFIED_QUALITY_FAMILIES if f not in QUALIFIED_FINE_TUNING_FAMILIES)
@@ -611,7 +607,7 @@ def _candidate_families_for_target(
     source: SignalImprovementSource,
 ) -> tuple[str, ...]:
     if source.stage == QUALIFIED_EVOLUTION_STAGE:
-        allowed = allowed_quality_families(source.grade, is_submitted=source.is_submitted)
+        allowed = allowed_quality_families(source.grade)
         return tuple(item.family for item in source.family_capacities if item.family in allowed)
     source_families = tuple(item.family for item in source.family_capacities
                             if (item.family not in SELF_CORRELATION_REPAIR_FAMILIES
