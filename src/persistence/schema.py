@@ -96,8 +96,7 @@ def add_pnl_storage(connection: sqlite3.Connection) -> None:
 
     The caller owns the transaction. Existing tables and data are never rewritten.
     """
-    expected = _migration_schema_objects(connection)
-    actual = _schema_objects(connection)
+    actual, expected = _migration_schemas(connection)
     if actual == expected:
         return
     previous = {
@@ -109,10 +108,17 @@ def add_pnl_storage(connection: sqlite3.Connection) -> None:
     _require_current_schema(connection, expected)
 
 
+def _before_appended_columns(sql: str, columns: str) -> str:
+    """Only the known final columns may differ. Preserve all earlier constraints."""
+    suffix = columns + ")"
+    if not sql.endswith(suffix):
+        raise ValueError("submission_research_migration_schema_mismatch")
+    return sql.removesuffix(suffix) + ")"
+
+
 def add_submission_research_storage(connection: sqlite3.Connection) -> None:
     """Add grade evidence and retirement storage, including the observed grade-only schema."""
-    expected = _migration_schema_objects(connection)
-    actual = _schema_objects(connection)
+    actual, expected = _migration_schemas(connection)
     if actual == expected:
         return
     table_key = ("table", "backtest_results", "backtest_results")
@@ -132,12 +138,12 @@ def add_submission_research_storage(connection: sqlite3.Connection) -> None:
                               if name not in present_columns}
     previous = dict(expected)
     if grade_missing:
-        previous[table_key] = expected[table_key].replace(", grade TEXT", "")
+        previous[table_key] = _before_appended_columns(expected[table_key], ", grade TEXT")
     if archive_missing:
         del previous[archive_key]
-    else:
-        for name, (kind, _) in missing_archive_fields.items():
-            previous[archive_key] = previous[archive_key].replace(f", {name} {kind}", "")
+    elif missing_archive_fields:
+        suffix = "".join(f", {name} {kind}" for name, (kind, _) in missing_archive_fields.items())
+        previous[archive_key] = _before_appended_columns(expected[archive_key], suffix)
     if actual != previous:
         raise ValueError("submission_research_migration_schema_mismatch")
     if not connection.in_transaction:
@@ -158,8 +164,7 @@ def add_submission_research_storage(connection: sqlite3.Connection) -> None:
 
 def add_submission_source_storage(connection: sqlite3.Connection) -> None:
     """Explicit additive migration; historical attempts retain the queue policy."""
-    expected = _migration_schema_objects(connection)
-    actual = _schema_objects(connection)
+    actual, expected = _migration_schemas(connection)
     if actual == expected:
         return
     key = ("table", "formal_submission_attempts", "formal_submission_attempts")
@@ -184,8 +189,7 @@ def require_optimization_submission_storage(connection: sqlite3.Connection) -> N
 
 def add_optimization_submission_source(connection: sqlite3.Connection) -> None:
     """Explicit transactional migration; retain all attempt data and relax only its manual source check."""
-    expected = _migration_schema_objects(connection)
-    actual = _schema_objects(connection)
+    actual, expected = _migration_schemas(connection)
     # This earlier migration must remain executable before adding repair bindings.
     reference_key = ("table", "backtest_mutation_references", "backtest_mutation_references")
     if reference_key not in actual:
@@ -218,8 +222,7 @@ def add_optimization_submission_source(connection: sqlite3.Connection) -> None:
 
 def add_optimization_run_storage(connection: sqlite3.Connection) -> None:
     """Freeze the explicit optimization mode; historical runs remain ordinary runs."""
-    expected = _migration_schema_objects(connection)
-    actual = _schema_objects(connection)
+    actual, expected = _migration_schemas(connection)
     if actual == expected:
         return
     key = ("table", "automated_runs", "automated_runs")
@@ -236,8 +239,7 @@ def add_optimization_run_storage(connection: sqlite3.Connection) -> None:
 
 def add_run_allocation_storage(connection: sqlite3.Connection) -> None:
     """Explicit additive migration; caller owns the transaction, no history rewrite."""
-    expected = _migration_schema_objects(connection)
-    actual = _schema_objects(connection)
+    actual, expected = _migration_schemas(connection)
     if actual == expected:
         return
     previous = {
@@ -252,8 +254,7 @@ def add_run_allocation_storage(connection: sqlite3.Connection) -> None:
 
 def add_mutation_reference_storage(connection: sqlite3.Connection) -> None:
     """Explicit additive migration; old repairs stay unbound, never guessed."""
-    expected = _migration_schema_objects(connection)
-    actual = _schema_objects(connection)
+    actual, expected = _migration_schemas(connection)
     # The existing binding upgrade must remain usable before the focused-plan
     # upgrade; historical repairs deliberately acquire no guessed bindings.
     run_key = ("table", "automated_runs", "automated_runs")
@@ -289,8 +290,7 @@ def add_quality_research_storage(connection: sqlite3.Connection) -> None:
 
 def add_sc_research_plan_storage(connection: sqlite3.Connection) -> None:
     """Explicit additive migration; freeze focused plans without changing history."""
-    expected = _migration_schema_objects(connection)
-    actual = _schema_objects(connection)
+    actual, expected = _migration_schemas(connection)
     if actual == expected:
         return
     key = ("table", "automated_runs", "automated_runs")
@@ -306,8 +306,7 @@ def add_sc_research_plan_storage(connection: sqlite3.Connection) -> None:
 
 def add_submission_check_storage(connection: sqlite3.Connection) -> None:
     """Explicit additive migration; no existing rows or tables are changed."""
-    expected = _migration_schema_objects(connection)
-    actual = _schema_objects(connection)
+    actual, expected = _migration_schemas(connection)
     if actual == expected:
         return
     previous = {key: value for key, value in expected.items() if key[2] != "submission_checks"}
@@ -323,8 +322,7 @@ def migrate_cancelled_backtest_reservations(connection: sqlite3.Connection) -> N
     Caller disables foreign keys before BEGIN IMMEDIATE and restores them after
     commit/rollback. Renaming the original table would redirect child references.
     """
-    expected = _migration_schema_objects(connection)
-    actual = _schema_objects(connection)
+    actual, expected = _migration_schemas(connection)
     if actual == expected:
         return
     table_key = ("table", "backtest_tasks", "backtest_tasks")
@@ -387,18 +385,21 @@ def _reference_schema_objects() -> dict[tuple[str, str, str], str]:
         return _schema_objects(reference)
 
 
-def _migration_schema_objects(connection) -> dict[tuple[str, str, str], str]:
-    """Earlier explicit migrations must remain usable before the sync upgrade."""
-    expected = _reference_schema_objects()
-    _omit_missing_catalog_download_storage(expected, _schema_objects(connection))
-    _omit_missing_idea_storage(expected, _schema_objects(connection))
-    key = ("table", "platform_submitted_alpha_syncs", "platform_submitted_alpha_syncs")
-    if key not in _schema_objects(connection):
-        expected.pop(key)
-    quality_key = ("table", "quality_research_tasks", "quality_research_tasks")
-    if quality_key not in _schema_objects(connection):
-        expected.pop(quality_key)
-    return expected
+def _migration_schemas(connection: sqlite3.Connection, *, adding: tuple[str, ...] = ()):
+    """Compare one reading of the database with its expected upgrade target."""
+    actual = _schema_objects(connection)
+    current = _reference_schema_objects()
+    expected = current.copy()
+    _omit_missing_catalog_download_storage(expected, actual)
+    _omit_missing_idea_storage(expected, actual)
+    for table in ("platform_submitted_alpha_syncs", "quality_research_tasks"):
+        key = ("table", table, table)
+        if key not in actual:
+            expected.pop(key)
+    for table in adding:
+        key = ("table", table, table)
+        expected[key] = current[key]
+    return actual, expected
 
 
 def add_formula_idea_storage(connection: sqlite3.Connection) -> None:
@@ -407,12 +408,7 @@ def add_formula_idea_storage(connection: sqlite3.Connection) -> None:
     Existing tasks get no idea record (they came from other generators) and existing
     runs get no idea policy (their template share is 0).
     """
-    expected = _migration_schema_objects(connection)
-    for table in _IDEA_TABLES:
-        key = ("table", table, table)
-        if key not in expected:
-            expected[key] = _reference_schema_objects()[key]
-    actual = _schema_objects(connection)
+    actual, expected = _migration_schemas(connection, adding=_IDEA_TABLES)
     if actual == expected:
         return
     previous = {key: value for key, value in expected.items() if key[2] not in _IDEA_TABLES}
@@ -437,10 +433,7 @@ def _omit_missing_idea_storage(expected, actual) -> None:
 
 def add_platform_retry_storage(connection: sqlite3.Connection) -> None:
     """Explicit additive migration: one table for platform-error resends; history untouched."""
-    expected = _migration_schema_objects(connection)
-    key = ("table", _RETRY_TABLE, _RETRY_TABLE)
-    expected[key] = _reference_schema_objects()[key]
-    actual = _schema_objects(connection)
+    actual, expected = _migration_schemas(connection, adding=(_RETRY_TABLE,))
     if actual == expected:
         return
     previous = {item: value for item, value in expected.items() if item[2] != _RETRY_TABLE}
