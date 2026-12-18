@@ -5,6 +5,7 @@ import sqlite3
 from datetime import datetime
 from execution.progress import LOGGER_NAME
 from execution.retirement import ResearchRetirement, load_retirement
+from execution.seed_peers import seed_peer_selector
 from execution.self_correlation import load_self_correlation_references
 from execution.qualified_candidates import load_frontier_priorities, load_qualified_evolution
 from generation.direction import DIRECTION_REVERSAL, reverse_direction_candidate
@@ -105,6 +106,7 @@ def synchronize_signal_seeds(
     # Newly admitted seeds block later candidates in the same batch, so batch
     # admission matches sequential admission.
     admitted_snapshots = list(seed_snapshots)
+    select_peers = seed_peer_selector(connection, retirement)
     parented = {mutation.parent_task_id for mutation in mutation_children.values()}
     for snapshot in candidates:
         mutation = mutation_children.get(snapshot.task.task_id)
@@ -134,12 +136,13 @@ def synchronize_signal_seeds(
         if (assess_seed_correlation(snapshot, references, series, correlations=correlations).state not in {"passed", "submitted"}
                 and snapshot.task.task_id not in repair_roots):
             continue
-        redundancy = assess_seed_redundancy(snapshot, tuple(admitted_snapshots), correlations=correlations)
+        peers = select_peers(snapshot, tuple(admitted_snapshots))
+        redundancy = assess_seed_redundancy(snapshot, peers, correlations=correlations)
         if redundancy == "failed":
             # A clearly stronger version of an idea whose seed has not been researched
             # yet replaces it, so each idea is represented by its best formula instead of
             # whichever version finished first. Researched seeds keep their lineage.
-            blockers = blocking_seeds(snapshot, tuple(admitted_snapshots), correlations=correlations)
+            blockers = blocking_seeds(snapshot, peers, correlations=correlations)
             replaceable = bool(blockers) and all(
                 blocker.task.task_id in (seed_ids | {record.root_task_id for record in created})
                 and blocker.task.task_id not in retirement.task_ids
@@ -149,7 +152,7 @@ def synchronize_signal_seeds(
                 and clearly_stronger(snapshot, blocker)
                 for blocker in blockers
             )
-            remaining = tuple(item for item in admitted_snapshots if item not in blockers)
+            remaining = tuple(item for item in peers if item not in blockers)
             if not replaceable or assess_seed_redundancy(
                     snapshot, remaining, correlations=correlations) != "passed":
                 continue
@@ -159,7 +162,8 @@ def synchronize_signal_seeds(
                 logging.getLogger(LOGGER_NAME).info(
                     "[种子] %s 由更强的同类公式 %s 接替（原种子尚未研究，回测结果保留）",
                     blocker.task.platform_alpha_id, snapshot.task.platform_alpha_id)
-            admitted_snapshots = list(remaining)
+            # A retired root ignored by this candidate may block a later window variant.
+            admitted_snapshots = [item for item in admitted_snapshots if item not in blockers]
         elif redundancy != "passed":
             continue
         assert snapshot.task.finished_at is not None
@@ -190,7 +194,8 @@ def load_signal_frontiers(
     ):
         raise ValueError("signal_frontier_excluded_tasks_invalid")
     mutations = list_backtest_mutations(connection)
-    retired = (retirement or load_retirement(connection)).task_ids
+    retirement = retirement or load_retirement(connection)
+    retired = retirement.task_ids
     roots = tuple(seed.root_task_id for seed in list_signal_seeds(connection))
     archived = frozenset(record.task_id for record in list_qualified_alpha_archive(connection))
     required = None
@@ -254,12 +259,11 @@ def load_signal_frontiers(
         connection, [decision.task_id for decision in optimizable if decision.task_id not in root_by_task],
         admitted=[task_id for task_id in (decision.task_id for decision in optimizable) if task_id in root_by_task],
         snapshots={snapshot.task.task_id: snapshot for snapshot in completed},
-        mutations=mutations, seed_roots=frozenset(roots),
+        mutations=mutations, seed_roots=frozenset(roots), retirement=retirement,
     ))
     selected = []
     for decision in optimizable:
         task_id = decision.task_id
-        # Keep the old roots in the comparison set. Retirement must not give a near-copy a new budget.
         if task_id in retired or task_id not in root_by_task:
             continue
         fact = facts[task_id]
@@ -284,6 +288,7 @@ def _independent_quality_roots(
     snapshots: dict[str, BacktestSnapshot],
     mutations: tuple[BacktestMutationRecord, ...],
     seed_roots: frozenset[str],
+    retirement: ResearchRetirement,
 ) -> dict[str, str]:
     """Give a qualified alpha outside every seed lineage its own quality lineage.
 
@@ -315,13 +320,26 @@ def _independent_quality_roots(
     candidates.sort(key=lambda item: (quality_order_key(item[0].result, item[0].yearly_stats),
                                       item[0].task.finished_at, item[0].task.task_id))
     kept = [(snapshots[task_id], None) for task_id in admitted]
+    # An unseeded quality lineage can also start a new budget. Apply the
+    # window check once to its original root, never to its mutations.
+    retired_seeds = tuple(snapshots[k] for k in retirement.seed_retired_at if k in snapshots)
+    select_peers = seed_peer_selector(connection, retirement)
+    windows = {root: peers for root in {root for _, root in candidates} if root in snapshots
+               if (peers := select_peers(snapshots[root], retired_seeds, windows_only=True))}
+    evidence = [s for s, _ in (*candidates, *kept)]
+    for root, peers in windows.items():
+        evidence.extend((snapshots[root], *peers))
     accounts = {snapshot.task.account_scope for snapshot, _ in candidates}
     series = tuple(record for account in sorted(accounts) for record in list_pnl_series(
         connection, account_scope=account, platform_alpha_ids=frozenset(
-            s.task.platform_alpha_id for s, _ in (*candidates, *kept) if s.task.account_scope == account)))
+            s.task.platform_alpha_id for s in evidence if s.task.account_scope == account)))
     correlations = PnlCorrelations(series)
+    blocked = {root for root, peers in windows.items()
+               if assess_seed_redundancy(snapshots[root], peers, correlations=correlations) != "passed"}
     selected: dict[str, str] = {}
     for snapshot, root in candidates:
+        if root in blocked:
+            continue
         others = tuple(other for other, other_root in kept if other_root != root)
         if assess_seed_redundancy(snapshot, others, correlations=correlations) != "passed":
             continue

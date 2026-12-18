@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cache
 
@@ -19,6 +19,8 @@ class ResearchRetirement:
     task_ids: frozenset[str] = frozenset()
     combo_task_ids: frozenset[str] = frozenset()
     inputs: frozenset[tuple[str, str]] = frozenset()
+    # A later confirmation must not retroactively unblock an older candidate.
+    seed_retired_at: dict[str, datetime] = field(default_factory=dict, hash=False)
 
     def blocks_combo(self, account: str, formula: str, *, parent: str | None = None) -> bool:
         """Recheck the two-signal or enhancement inputs in the batch transaction."""
@@ -59,24 +61,25 @@ def _subtrees(expr: Expression):
 
 def derive_retirement(
     tasks: tuple[BacktestTaskRecord, ...], mutations: tuple[BacktestMutationRecord, ...],
-    seed_ids: set[str], templates: dict[str, str], confirmed: set[str],
-    submitted: tuple[tuple[str, str, str], ...],
+    seed_ids: set[str], templates: dict[str, str], confirmed: dict[str, datetime],
+    submitted: tuple[tuple[str, str, str, datetime], ...],
 ) -> ResearchRetirement:
     by_id = {t.task_id: t for t in tasks}
     links = {m.child_task_id: m for m in mutations}
     by_alpha = defaultdict(set)
     by_formula = defaultdict(set)
     sources = defaultdict(list)
-    winners = set(confirmed)
+    winners = dict(confirmed)
     for t in tasks:
         if t.status == "completed":
             by_alpha[t.account_scope, t.platform_alpha_id].add(t.task_id)
             by_formula[t.account_scope, normalize_submitted_formula(t.formula)].add(t.task_id)
             sources[t.account_scope, t.formula].append(t)
-    for account, alpha, text in submitted:
+    for account, alpha, text, at in submitted:
         matches = by_alpha[account, alpha] or by_formula[account, text]
         if len(matches) == 1:
-            winners.update(matches)
+            key, = matches
+            winners[key] = min(at, winners.get(key, at))
     if not winners:
         return ResearchRetirement()
 
@@ -145,19 +148,27 @@ def derive_retirement(
             return frozenset()
         return frozenset(s for s in found if by_id[s].formula in present)
 
-    closed = {owners[k] for k in winners}
-    for k in winners:
-        closed.update(owners[s] for s in contributors(k))
+    closed: dict[str, datetime] = {}
+    for k, at in winners.items():
+        for source in (k, *contributors(k)):
+            root = owners[source]
+            closed[root] = min(at, closed.get(root, at))
     # A different task ID or setting does not make a retired expression new.
     # Block its own descendants, without linking unrelated ancestors or siblings.
-    identities = {(by_id[k].account_scope, normalize_submitted_formula(by_id[k].formula))
-                  for k, family in owners.items() if family in closed}
-    aliases = {t.task_id for t in tasks
-               if (t.account_scope, normalize_submitted_formula(t.formula)) in identities}
-    retired = frozenset(k for k in by_id if any(a in aliases for a in ancestry(k)))
+    identities = {}
+    for task in tasks:
+        at = closed.get(owners[task.task_id])
+        if at is not None:
+            identity = (task.account_scope, normalize_submitted_formula(task.formula))
+            identities[identity] = min(at, identities.get(identity, at))
+    aliases = {t.task_id: identities.get((t.account_scope, normalize_submitted_formula(t.formula))) for t in tasks}
+    retired = frozenset(k for k in by_id if any(aliases[a] is not None for a in ancestry(k)))
+    seed_retired_at = {k: min(aliases[a] for a in ancestry(k) if aliases[a] is not None)
+                       for k in seed_ids & retired}
     # An unsubmitted mix can still evolve. It cannot recycle a retired
     # component as an input to a new mix. Its own family stays open.
     blocked = retired | frozenset(k for k in by_id if k not in retired
                                   and any(s in retired for s in contributors(k)))
     return ResearchRetirement(retired, blocked,
-                              frozenset((by_id[k].account_scope, by_id[k].formula) for k in blocked))
+                              frozenset((by_id[k].account_scope, by_id[k].formula) for k in blocked),
+                              seed_retired_at)
