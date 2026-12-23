@@ -1,4 +1,4 @@
-"""Loopback-only HTTP adapter for the existing research commands."""
+"""Local console, served directly or through Docker's loopback port mapping."""
 from __future__ import annotations
 
 import json
@@ -29,8 +29,9 @@ GRADES = {"SPECTACULAR", "EXCELLENT", "GOOD", "AVERAGE", "INFERIOR"}
 class ConsoleServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, port, reader, *, read_only=False, assets=None):
+    def __init__(self, port, reader, *, read_only=False, assets=None, container=False):
         self.reader = reader
+        self.container = container
         self.jobs = ConsoleJobs(reader, read_only=read_only)
         self.report_slot = threading.BoundedSemaphore(1)
         self.series = ConsoleSeries(reader, read_only=read_only)
@@ -39,11 +40,17 @@ class ConsoleServer(ThreadingHTTPServer):
         self.auth = ConsoleAuth()
         self.assets = Path(assets).resolve() if assets else None
         self.events = None
-        super().__init__(("127.0.0.1", port), ConsoleHandler)
+        super().__init__(("0.0.0.0" if container else "127.0.0.1", port), ConsoleHandler)
         self.allowed_hosts = {f"127.0.0.1:{self.server_port}", f"localhost:{self.server_port}"}
-        self.allowed_origins = {f"http://{host}" for host in self.allowed_hosts} | {
-            "http://127.0.0.1:5173", "http://localhost:5173", "http://127.0.0.1:4173", "http://localhost:4173"}
+        self.allowed_origins = {f"http://{host}" for host in self.allowed_hosts}
+        if not container:
+            self.allowed_origins.update({"http://127.0.0.1:5173", "http://localhost:5173",
+                                         "http://127.0.0.1:4173", "http://localhost:4173"})
         self.events = ConsoleEvents(reader.paths, self.jobs)
+
+    @property
+    def setup_required(self):
+        return self.container and not self.jobs.read_only and not self.reader.paths.environment.exists()
 
     def server_close(self):
         if self.events is not None:
@@ -86,6 +93,10 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 return self._json(403, {"error": "console_token_required"})
             if not write and parsed.path == "/api/events":
                 return self._events(parse_qs(parsed.query, keep_blank_values=True))
+            if self.server.setup_required and parsed.path not in {
+                "/api/session", "/api/login", "/api/logout", "/api/setup", "/api/jobs",
+            }:
+                return self._json(409, {"error": "console_setup_required"})
             if write and parsed.path in {"/api/logic", "/api/logic/report"}:
                 if self.server.jobs.read_only:
                     raise ValueError("console_read_only")
@@ -125,12 +136,18 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     return self._json(200, save_logic(reader.paths, scope, payload))
                 if parsed.path == "/api/settings":
                     return self._json(200, self.server.jobs.save_settings(payload))
-                if parsed.path == "/api/jobs":
-                    request = _job_request(payload)
+                if parsed.path in {"/api/jobs", "/api/setup"}:
                     request_id = self.headers.get("Idempotency-Key", "")
                     if not re.fullmatch(r"[A-Za-z0-9_-]{16,80}", request_id):
                         raise ValueError("console_request_id_invalid")
-                    job_id = self.server.jobs.start(request, request_id)
+                    if parsed.path == "/api/setup":
+                        if not self.server.setup_required:
+                            return self._json(403, {"error": "console_setup_disabled"})
+                        job_id = self.server.jobs.start({"kind": "setup"}, request_id, setup=payload)
+                    else:
+                        if self.server.setup_required:
+                            return self._json(409, {"error": "console_setup_required"})
+                        job_id = self.server.jobs.start(_job_request(payload), request_id)
                     return self._json(202, {"job_id": job_id})
                 if parsed.path == "/api/jobs/stop" and set(payload) == {"job_id"}:
                     self.server.jobs.stop(_identity(payload["job_id"]))
@@ -182,7 +199,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 account, ready, error = None, False, "console_data_unavailable"
             return {"csrf_token": self.server.csrf_token, "read_only": self.server.jobs.read_only,
                     "account_scope": account, "ready": ready, "error": error,
-                    "platform_session": "unchecked"}
+                    "platform_session": "unchecked", "setup_required": self.server.setup_required}
         if path == "/api/settings":
             return reader.settings()
         if path in {"/api/analysis/quality", "/api/analysis/correlation"}:
@@ -371,8 +388,8 @@ def _job_request(payload):
     raise ValueError("console_operation_invalid")
 
 
-def serve_console(paths: ConsolePaths, *, port=8787, read_only=False, assets=None):
-    server = ConsoleServer(port, ConsoleReader(paths), read_only=read_only, assets=assets)
+def serve_console(paths: ConsolePaths, *, port=8787, read_only=False, assets=None, container=False):
+    server = ConsoleServer(port, ConsoleReader(paths), read_only=read_only, assets=assets, container=container)
     print(f"Alpha Garden: http://127.0.0.1:{server.server_port} ({'只读' if read_only else '可运行与提交'})", flush=True)
     try:
         server.serve_forever()

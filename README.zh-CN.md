@@ -43,6 +43,22 @@ Alpha Garden 是面向 **WorldQuant BRAIN** 的本地公式研究工作台：Pyt
 
 ## 快速开始
 
+### Docker 一键启动（推荐）
+
+下载并解压项目，在本机启动 Docker Desktop（Linux 容器）。Windows 用户双击 [start-docker.cmd](start-docker.cmd) 即可构建并打开控制台。也可在仓库根目录用 Docker Compose V2 或更新版本执行一条命令。
+
+```sh
+docker compose up -d --build --wait
+```
+
+1. 打开 <http://127.0.0.1:8787>，用本地控制台账号 `admin` / `123123` 登录。首次构建需要联网下载镜像和前端依赖，无需在本机安装 Python、Node.js 或 pnpm。
+2. 在「连接 WorldQuant BRAIN」填写 BRAIN 邮箱和密码，点击「连接并同步」。系统会初始化数据库并同步字段、算子、已提交公式与收益曲线。同步失败可用原账号重试。启动容器和同步都不会发起回测或提交公式。
+3. 同步完成后进入工作台，在「运行设置」确认预算，再从「运行中心」启动研究。再次启动直接使用已有数据。
+
+Docker 使用独立的命名卷 `alpha-garden_state`，不会导入本机已有的研究库或账号。同步成功后凭据以明文保存在卷内，仅适合可信的本机使用。不要将端口暴露到公网。停止时使用 `docker compose down`，**不要加 `-v`**。换端口、更新及故障处理见[运维手册](docs/operations.zh-CN.md#docker)。
+
+### 手动安装
+
 需要 **Python 3.11+**、**Node.js 24 + pnpm 11** 和一个 **WorldQuant BRAIN 账号**。以下命令在仓库根目录用 PowerShell 执行。
 
 **1. 安装并配置**

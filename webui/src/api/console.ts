@@ -17,7 +17,7 @@ export interface Run {
   planned?: number; finished?: number; completed?: number;
   can_resume: boolean; resume_blocked_reason: string | null;
 }
-export interface Session { csrf_token: string; read_only: boolean; ready: boolean; account_scope: string | null; error: string | null }
+export interface Session { csrf_token: string; read_only: boolean; ready: boolean; account_scope: string | null; error: string | null; setup_required?: boolean }
 export interface Progress { source: string; completed: number; planned: number }
 export interface DashboardActivity {
   observed_at: string; dates: string[]; trend: number[];
@@ -56,7 +56,11 @@ export interface Job {
   result: { submitted_count?: number; new_submitted_count?: number; already_active_count?: number; ineligible_count?: number; failed_count?: number; unresolved_count?: number; completed: boolean; stop_reason?: string } | null;
   error: string | null; progress: { at: string; message: string } | null; logs: { at: string; message: string }[];
 }
-export interface Jobs { items: Job[]; busy: boolean }
+export interface Jobs {
+  items: Job[];
+  busy: boolean;
+  setup?: { status: string; error: string | null; message: string };
+}
 
 export type JobReceipt = { id: string; sessionToken: string };
 export type PendingRequest = { body: string; id: string };

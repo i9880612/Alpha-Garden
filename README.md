@@ -43,6 +43,22 @@ Alpha Garden is a local research workspace for **WorldQuant BRAIN**. A Python en
 
 ## Quick start
 
+### Docker (recommended)
+
+Download and extract the project, then start Docker Desktop in Linux container mode. On Windows, double-click [start-docker.cmd](start-docker.cmd) to build and open the console. Alternatively, run this command at the repository root with Docker Compose v2 or later.
+
+```sh
+docker compose up -d --build --wait
+```
+
+1. Open <http://127.0.0.1:8787> and sign in to the local console with `admin` / `123123`. The first build downloads images and frontend dependencies. Docker supplies Python, Node.js and pnpm.
+2. Enter your WorldQuant BRAIN email and password on the connection screen and start the sync. This initializes the database and retrieves fields, operators, submitted alphas and PnL. Retry with the same account after an interruption. Neither startup nor sync runs backtests or submits alphas.
+3. Review your settings and budget before starting research. Subsequent starts reuse your data.
+
+Docker keeps a separate workspace in the `alpha-garden_state` volume. It does not import your host database or credentials. After sync, the volume stores credentials in plain text. Use a trusted machine and keep the port local. Stop with `docker compose down` **without `-v`**. See [Docker operations (Chinese)](docs/operations.zh-CN.md#docker) for updates and troubleshooting.
+
+### Manual installation
+
 You need **Python 3.11+**, **Node.js 24 + pnpm 11** and a **WorldQuant BRAIN account**. Run the commands below in PowerShell from the repository root.
 
 **1. Install and configure**

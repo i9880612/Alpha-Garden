@@ -4,6 +4,16 @@
 
 本文面向日常使用与维护，按常见任务说明命令行操作、存储清理与异常处理。命令行默认使用 `data/alpha_garden.sqlite3`、`config/` 和 `.env`，可通过 `--database`、`--settings`、`--env` 覆盖。
 
+## Docker
+
+仓库根目录运行 `docker compose up -d --build --wait`。Windows 可双击 `start-docker.cmd`，脚本会检查 Docker Desktop 并在服务就绪后打开浏览器。初次构建需要访问 Docker Hub 和 npm。首次登录流程见[快速开始](../README.zh-CN.md#快速开始)。
+
+- **访问**　默认仅发布到 `127.0.0.1:8787`。若端口冲突，先在 PowerShell 中执行 `$env:ALPHA_GARDEN_PORT = "18787"` 再启动，用 `http://127.0.0.1:18787` 访问。使用同一终端管理容器以保持端口配置一致。不要用 `--container` 在宿主机直接启动服务，它只用于容器内部监听。
+- **状态**　`docker compose ps` 显示容器状态，`docker compose logs --tail 60 web` 查看启动日志。健康检查只验证本地网页服务。BRAIN 账号认证和同步由登录后的页面单独显示。未完成时使用相同邮箱重试，保留已经下载的目录分页。
+- **持久化**　命名卷挂载在 `/app/state`，包括 `data/` 下的 SQLite 研究库和金融逻辑库、`config/` 下的运行设置及凭据文件 `.env`。同步成功前不会启用新凭据。Docker 管理员能读取卷内文件。不要上传数据卷、泄露日志或公开服务端口。已有本地安装独立保留，不要让两个实例同时操作同一账号或研究库。
+- **更新和停止**　先在运行中心暂停任务，等当前请求结束。更新仓库后再次运行启动命令，已有数据卷继续使用。用 `docker compose stop` 暂停服务，`docker compose start` 恢复服务。移除容器保留数据用 `docker compose down`。删除数据卷会清除该实例的账号、设置和研究记录。
+- **日常操作**　登录后用原有网页流程管理研究。需要主动重新同步已提交基线时，先确认没有其他操作，再执行 `docker compose exec web python -m alpha_garden.cli sync-submitted`。重启服务不会自动续跑、回测或提交。
+
 ## 高频命令速查
 
 | 场景 | 命令 | 访问平台 |

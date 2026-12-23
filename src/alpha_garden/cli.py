@@ -70,6 +70,8 @@ def build_parser() -> argparse.ArgumentParser:
     operators.add_argument("--env", type=Path, default=Path(".env"))
     web = commands.add_parser("web", help="启动本机网页控制台和接口；不会自动运行或提交。")
     web.add_argument("--port", type=int, default=8787)
+    web.add_argument("--container", action="store_true",
+                     help="仅供本机 Docker 部署，容器内监听所有接口并启用首次配置。")
     web.add_argument("--read-only", action="store_true", help="仅查看本地数据，禁用运行和提交操作。")
     web.add_argument("--database", type=Path, default=Path("data/alpha_garden.sqlite3"))
     web.add_argument("--settings", type=Path, default=Path("config/backtest.default.json"))
@@ -306,7 +308,8 @@ def run(argv: Sequence[str] | None = None) -> int:
             parser.error("端口必须在 1 到 65535 之间。")
         try:
             serve_console(ConsolePaths(arguments.database, arguments.settings, arguments.run_config, arguments.env),
-                          port=arguments.port, read_only=arguments.read_only, assets=arguments.assets)
+                          port=arguments.port, read_only=arguments.read_only, assets=arguments.assets,
+                          container=arguments.container)
         except OSError as exc:
             print(f"网页服务启动失败：{exc}", file=sys.stderr)
             return 1

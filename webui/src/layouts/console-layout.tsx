@@ -8,6 +8,7 @@ import { Outlet, useLocation, useNavigate } from "react-router-dom";
 
 import { getSelectedConsoleRouteKey } from "@/router/console-routes";
 import { ConsoleProvider } from "@/api/provider";
+import FirstRun from "@/views/console/first-run";
 import AlphaLoading from "@/components/alpha-loading";
 
 import ConsoleHeader from "./console/console-header";
@@ -125,6 +126,7 @@ const ConsoleLayout = () => {
         },
       }}
     >
+      <FirstRun zh={locale === "zh-CN"}>
       <Layout className={`ag-console-shell ag-console-shell--${consoleTheme} ${location.pathname === "/" ? "ag-console-shell--home" : ""} ${isMobile ? "ag-console-shell--mobile" : ""}`} style={{ minHeight: "100vh", background: themeTokens.pageBg }}>
         {isMobile && !collapsed ? <button className="ag-mobile-sider-mask is-open" aria-label={locale === "zh-CN" ? "关闭导航" : "Close navigation"} type="button" onClick={() => setCollapsed(true)} /> : null}
         <ConsoleSidebar theme={consoleTheme} collapsed={collapsed} locale={locale} selectedKey={selectedKey} onMenuClick={handleMenuClick} />
@@ -145,6 +147,7 @@ const ConsoleLayout = () => {
           </Content>
         </Layout>
       </Layout>
+      </FirstRun>
     </ConfigProvider>
     </ConsoleProvider>
   );

@@ -1,0 +1,23 @@
+# Keep the build context independent of the local research environment.
+**
+!Dockerfile
+!LICENSE
+!src/**/*.py
+!config/backtest.default.json
+!config/run.default.json
+!webui/package.json
+!webui/pnpm-lock.yaml
+!webui/index.html
+!webui/postcss.config.js
+!webui/tailwind.config.js
+!webui/tsconfig*.json
+!webui/vite.config.ts
+!webui/src/**
+!webui/public/**
+**/node_modules
+**/dist
+**/__pycache__
+**/.env*
+**/*.sqlite*
+**/*.db
+**/*.log

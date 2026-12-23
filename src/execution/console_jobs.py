@@ -16,6 +16,7 @@ from execution.launch import launch_automated_run, resume_automated_run
 from execution.progress import LOGGER_NAME
 from execution.run_config import load_automated_run_limits
 from execution.console_settings import save_settings
+from execution.console_setup import setup_account, setup_console
 from execution.runs import AutomatedRunPaused
 from execution.submission_runner import submit_queued_alphas, submit_ranked_alphas
 
@@ -40,10 +41,16 @@ class ConsoleJobs:
 
     def snapshot(self):
         with self._lock:
-            return {"items": [{**job, "logs": list(job["logs"])} for job in reversed(self._jobs)],
-                    "busy": bool(self._thread and self._thread.is_alive())}
+            snapshot = {"items": [{**job, "logs": list(job["logs"])} for job in reversed(self._jobs)
+                                  if job["request"]["kind"] != "setup"],
+                        "busy": bool(self._thread and self._thread.is_alive())}
+            if self._jobs and self._jobs[-1]["request"]["kind"] == "setup":
+                job = self._jobs[-1]
+                snapshot["setup"] = {"status": job["status"], "error": job["error"],
+                                     "message": job["logs"][-1]["message"] if job["logs"] else ""}
+            return snapshot
 
-    def start(self, request, request_id):
+    def start(self, request, request_id, *, setup=None):
         if self.read_only:
             raise ValueError("console_read_only")
         with self._lock:
@@ -59,8 +66,12 @@ class ConsoleJobs:
             # Validate before creating a worker or touching a running research plan.
             if request["kind"] == "run":
                 self.reader.settings()
-            settings = load_worldquant_connection_settings(self.reader.paths.environment)
-            self.reader.runs()
+            if request["kind"] == "setup":
+                # Credentials go to the worker only, never to the job or its receipt.
+                settings = setup_account(self.reader.paths, setup)
+            else:
+                settings = load_worldquant_connection_settings(self.reader.paths.environment)
+                self.reader.runs()
             if request["kind"] == "submit" and "task_id" in request:
                 self.reader.require_selected_submission(request["task_id"], request.get("source", "optimization"))
             if request["kind"] == "resume":
@@ -168,6 +179,8 @@ class ConsoleJobs:
 
     def _execute(self, job, settings):
         paths, request = self.reader.paths, job["request"]
+        if request["kind"] == "setup":
+            return setup_console(paths, settings, clock=self._clock, waiter=self._wait)
         common = {"clock": self._clock, "waiter": self._wait, "expected_settings": settings}
         if request["kind"] == "submit" and request.get("grade") == "RANKED":
             completion = submit_ranked_alphas(paths.database, paths.environment, max_submissions=request["count"],

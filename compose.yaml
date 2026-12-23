@@ -1,0 +1,25 @@
+name: alpha-garden
+services:
+  web:
+    build: .
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp:mode=1777,noexec,nosuid,nodev
+    security_opt:
+      - no-new-privileges:true
+    command: ["web", "--container", "--assets", "/app/webui/dist", "--port", "${ALPHA_GARDEN_PORT:-8787}"]
+    ports:
+      - "127.0.0.1:${ALPHA_GARDEN_PORT:-8787}:${ALPHA_GARDEN_PORT:-8787}"
+    volumes:
+      - state:/app/state
+    stop_grace_period: 3m
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${ALPHA_GARDEN_PORT:-8787}/api/auth', timeout=3).close()"]
+      interval: 30s
+      start_period: 5s
+      timeout: 5s
+      retries: 3
+volumes:
+  state:
