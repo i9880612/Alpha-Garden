@@ -8,6 +8,7 @@ from concurrent.futures import Future
 from datetime import UTC, date, datetime
 
 from persistence.submissions import next_formal_check_due
+from persistence.logic_library import library_path
 
 
 # Cached views opened recently are recomputed in the background once the database has
@@ -162,7 +163,8 @@ class ConsoleEvents:
                 self._connection.row_factory = sqlite3.Row
                 self._connection.execute("PRAGMA query_only=ON")
                 self._identity = identity
-            database = (identity, self._connection.execute("PRAGMA data_version").fetchone()[0])
+            database = (identity, self._connection.execute("PRAGMA data_version").fetchone()[0],
+                        _file_stamp(library_path(self.paths.database)))
         except (OSError, sqlite3.Error):
             if self._connection is not None:
                 self._connection.close()

@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from execution.qualified_candidates import load_submittable_qualified_candidates, load_submission_opportunity_ids
+from execution.quality_research import available_optimization_attempts
 from execution.console_settings import read_settings
 from execution.launch import run_resume_rejection
 from execution.seeds import load_signal_frontiers
@@ -18,6 +19,7 @@ from generation.direction import DIRECTION_REVERSAL
 from generation.self_correlation import SELF_CORRELATION_REPAIR_FAMILIES
 from learning.frontiers import PARENT_ATTEMPT_BUDGET, count_parent_attempts
 from persistence.backtests import get_backtest_task, list_backtest_mutations
+from persistence.formula_ideas import get_formula_idea
 from persistence.console_research import catalog_page, formula_children_page, formula_research, seed_memberships
 from generation.formula import analyze_formula
 from generation.parser import parse_formula
@@ -191,6 +193,8 @@ class ConsoleReader:
         account = self.account_scope
         with read_console_database(self.paths.database) as connection:
             detail = formula_research(connection, account, task_id)
+            idea = get_formula_idea(connection, task_id)
+            detail["logic"] = ({"id": idea.template_id, "hypothesis": idea.hypothesis} if idea else None)
             snapshot = get_backtest_task(connection, task_id)
             row = self._facts(connection, account, task_ids=(task_id,), include_check_details=True)[0]
             row["backtest_failed_checks"] = failed_backtest_checks(connection, account, (task_id,)).get(task_id, [])
@@ -298,13 +302,15 @@ class ConsoleReader:
     def dashboard_research(self):
         account = self.account_scope
         with read_console_database(self.paths.database) as connection:
-            frontiers = load_signal_frontiers(connection, optimization_only=True)
-            branches = [branch for frontier in frontiers.records for branch in frontier.branches
-                        if branch.account_scope == account]
+            retirement = load_retirement(connection)
+            frontiers = load_signal_frontiers(connection, optimization_only=True, retirement=retirement)
+            branches = tuple(branch for frontier in frontiers.records for branch in frontier.branches
+                             if branch.account_scope == account)
+            attempts = available_optimization_attempts(connection, branches, retirement=retirement)
             manual = list_submission_candidates(connection, account_scope=account, source="qualified_archive")
         return {"observed_at": datetime.now().astimezone().isoformat(),
                 "optimization_parents": len(branches),
-                "optimization_attempts": sum(branch.remaining_attempts for branch in branches),
+                "optimization_attempts": attempts,
                 "manual_candidates": len(manual)}
 
     def dashboard_progress(self):

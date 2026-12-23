@@ -137,4 +137,6 @@ Detailed documentation is maintained in Simplified Chinese:
 
 ## License
 
-[MIT](LICENSE). Provided as is, without a commitment to ongoing maintenance or support.
+Alpha Garden is source-available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Section 2 excludes Anthropic, PBC and the other parties it defines. Other users may use, modify and distribute the software, including commercially, subject to the license terms.
+
+The project is provided as is, without a commitment to ongoing maintenance or support.

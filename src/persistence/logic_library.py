@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from contextlib import closing, contextmanager
 from pathlib import Path
 
@@ -21,6 +22,9 @@ def edit_library(database):
         db.execute("""CREATE TABLE IF NOT EXISTS logic (
             scope TEXT NOT NULL, id TEXT NOT NULL, enabled INTEGER NOT NULL,
             definition TEXT, PRIMARY KEY(scope,id))""")
+        db.execute("""CREATE TABLE IF NOT EXISTS imports (
+            scope TEXT NOT NULL, digest TEXT NOT NULL, state TEXT NOT NULL,
+            started REAL NOT NULL, PRIMARY KEY(scope,digest))""")
         yield db
 
 
@@ -43,3 +47,26 @@ def store_logic(db, scope, key, enabled, definition=None):
     db.execute("""INSERT INTO logic VALUES(?,?,?,?) ON CONFLICT(scope,id)
                   DO UPDATE SET enabled=excluded.enabled, definition=excluded.definition""",
                (scope, key, int(enabled), body))
+
+
+def reserve_report(db, scope, digest, *, retry):
+    previous = db.execute("SELECT state,started FROM imports WHERE scope=? AND digest=?",
+                          (scope, digest)).fetchone()
+    now = time.time()
+    if previous:
+        state, started = previous
+        if state == "done":
+            raise ValueError("console_report_duplicate")
+        if state == "running" and now - started < 600:
+            raise ValueError("console_report_busy")
+        if not retry:
+            raise ValueError("console_report_retry_required")
+    db.execute("INSERT OR REPLACE INTO imports VALUES(?,?,?,?)", (scope, digest, "running", now))
+    return now
+
+
+def finish_report(db, scope, digest, started, state):
+    updated = db.execute("UPDATE imports SET state=? WHERE scope=? AND digest=? AND started=? AND state='running'",
+                         (state, scope, digest, started))
+    if updated.rowcount != 1:
+        raise ValueError("console_report_reservation_changed")

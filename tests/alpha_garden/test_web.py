@@ -198,6 +198,31 @@ class ConsoleHTTPTests(unittest.TestCase):
         self.assertEqual((status, value["error"]), (403, "console_read_only"))
         self.assertFalse(self.server.jobs.snapshot()["items"])
 
+    def test_logic_actions_require_auth_token_current_scope_and_write_access(self):
+        from persistence.logic_library import library_path
+
+        status, library = self.request("/api/logic")
+        self.assertEqual(status, 200)
+        self.assertTrue(library["items"])
+        entry = library["items"][0]
+        payload = {"id": entry["template_id"], "enabled": False}
+        headers = {"Content-Type": "application/json", "X-Logic-Scope": library["scope"]}
+        self.assertEqual(self.request("/api/logic", "POST", payload, headers)[0], 403)
+        headers["X-Console-Token"] = self.server.csrf_token
+        for path in ("/api/logic", "/api/logic/report?ext=pdf"):
+            self.assertEqual(self.request(path, "POST", payload, headers)[0], 403)
+        self.assertFalse(library_path(self.reader.paths.database).exists())
+        self.server.jobs.read_only = False
+        wrong_scope = {**headers, "X-Logic-Scope": "another-account"}
+        self.assertEqual(self.request("/api/logic", "POST", payload, wrong_scope)[0], 400)
+        with patch("execution.logic_reports._post") as remote:
+            self.assertEqual(self.request("/api/logic/report?ext=pdf", "POST", payload,
+                {**headers, "Content-Type": "application/octet-stream"})[0], 400)
+            remote.assert_not_called()
+        self.assertEqual(self.request("/api/logic", "POST", payload, headers)[0], 200)
+        after = self.request("/api/logic")[1]
+        self.assertFalse(next(row for row in after["items"] if row["template_id"] == payload["id"])["enabled"])
+
     def test_resume_rejects_terminal_runs_before_creating_jobs_but_keeps_recovery_paths(self):
         from execution.run_config import load_automated_run_limits
         from execution.runs import prepare_automated_run

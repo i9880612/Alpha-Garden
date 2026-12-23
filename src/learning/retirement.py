@@ -47,6 +47,19 @@ def _source_terms(formula: str, parent: str | None) -> tuple[str, ...]:
     return tuple(render_formula(part) for part in parts or ())
 
 
+def combo_source_ids(entry: BacktestTaskRecord, sources, templates: dict[str, str]) -> tuple[str, ...]:
+    """Only unambiguous single-template inputs already completed when the pair was built."""
+    cutoff = datetime.fromisoformat(entry.created_at)
+    selected = []
+    for term in _source_terms(entry.formula, None):
+        ids = {s.task_id for s in sources.get((entry.account_scope, term), ())
+               if s.task_id != entry.task_id and datetime.fromisoformat(s.finished_at) <= cutoff
+               and s.task_id in templates and templates[s.task_id] != COMBO_TEMPLATE_ID}
+        if len(ids) == 1:
+            selected.extend(ids)
+    return tuple(selected)
+
+
 def _subtrees(expr: Expression):
     yield expr
     if isinstance(expr, Call):
@@ -114,21 +127,14 @@ def derive_retirement(
     def added_sources(step):
         entry = by_id[step]
         if templates.get(step) == COMBO_TEMPLATE_ID:
-            options = [(term,) for term in _source_terms(entry.formula, None)]
-        elif step in links and links[step].action == COMBO_ENHANCEMENT:
-            options = [_source_terms(entry.formula, by_id[links[step].parent_task_id].formula)]
-        else:
+            return combo_source_ids(entry, sources, templates)
+        if step not in links or links[step].action != COMBO_ENHANCEMENT:
             return ()
-        selected = []
+        terms = _source_terms(entry.formula, by_id[links[step].parent_task_id].formula)
         cutoff = datetime.fromisoformat(entry.created_at)
-        for terms in options:
-            ids = {s.task_id for text in terms for s in sources[entry.account_scope, text]
-                   if s.task_id != step and datetime.fromisoformat(s.finished_at) <= cutoff
-                   and (templates.get(step) != COMBO_TEMPLATE_ID
-                        or (s.task_id in templates and templates[s.task_id] != COMBO_TEMPLATE_ID))}
-            if len(ids) == 1:
-                selected.extend(ids)
-        return tuple(selected)
+        ids = {s.task_id for text in terms for s in sources[entry.account_scope, text]
+               if s.task_id != step and datetime.fromisoformat(s.finished_at) <= cutoff}
+        return tuple(ids) if len(ids) == 1 else ()
 
     @cache
     def contributors(k):

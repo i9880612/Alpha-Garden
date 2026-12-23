@@ -27,6 +27,11 @@ export default function FormulaDetails({ taskId, zh, onClose }: { taskId: string
       </Space>
       <Card title={zh ? "表达式" : "Expression"}>
         <FormulaCode expression={data.expression} theme={theme} />
+        {data.logic && <Typography.Paragraph style={{ margin: "12px 0 0" }}>
+          <Typography.Text type="secondary">{zh ? "生成逻辑 · " : "Hypothesis · "}</Typography.Text>
+          {data.logic.id === "combo" ? data.logic.hypothesis :
+            <Link to={`/logic?search=${encodeURIComponent(data.logic.id)}`}>{data.logic.hypothesis}</Link>}
+        </Typography.Paragraph>}
       </Card>
       <Descriptions bordered styles={{ label: { background: token.colorBgContainer, whiteSpace: "nowrap" }, content: { background: token.colorBgContainer } }} column={{ xs: 1, sm: 2, lg: 3 }} items={[
         { key: "task", label: zh ? "任务编号" : "Task ID", span: "filled", children: <Typography.Text copyable style={{ overflowWrap: "anywhere" }}>{row.task_id}</Typography.Text> },

@@ -12,6 +12,8 @@ import NotFoundPage from "@/views/console/not-found";
 import CatalogPage from "@/views/console/catalog";
 import AnalysisPage from "@/views/console/analysis";
 import SeedsPage from "@/views/console/seeds";
+import LogicPage from "@/views/console/logic";
+import { PartitionOutlined } from "@ant-design/icons";
 
 const pages = [
   { path: "/", title: { "zh-CN": "工作台", "en-US": "Dashboard" }, icon: <HomeOutlined />, element: <HomePage /> },
@@ -19,6 +21,7 @@ const pages = [
   { path: "/formulas", title: { "zh-CN": "公式库", "en-US": "Formulas" }, icon: <DatabaseOutlined />, element: <FormulasPage key="all" /> },
   { path: "/seeds", title: { "zh-CN": "种子池", "en-US": "Seed pool" }, icon: <BranchesOutlined />, element: <SeedsPage /> },
   { path: "/optimization", title: { "zh-CN": "专项优化公式", "en-US": "Optimization formulas" }, icon: <ExperimentOutlined />, element: <FormulasPage key="optimization" category="optimization" /> },
+  { path: "/logic", title: { "zh-CN": "金融逻辑", "en-US": "Financial logic" }, icon: <PartitionOutlined />, element: <LogicPage /> },
   { path: "/data", title: { "zh-CN": "数据目录", "en-US": "Data catalog" }, icon: <AppstoreOutlined />, element: <CatalogPage key="fields" kind="fields" /> },
   { path: "/operators", title: { "zh-CN": "算子库", "en-US": "Operators" }, icon: <FunctionOutlined />, element: <CatalogPage key="operators" kind="operators" /> },
   { path: "/analysis", title: { "zh-CN": "回测分析", "en-US": "Backtest analysis" }, icon: <BarChartOutlined />, element: <AnalysisPage /> },
@@ -36,7 +39,7 @@ export const consoleRouteObjects: RouteObject[] = [
 export const createConsoleMenuItems = (locale: ConsoleLocale): MenuProps["items"] =>
   [
     { key: "overview", label: locale === "zh-CN" ? "概览" : "Overview", type: "group", children: ["/"] },
-    { key: "research", label: locale === "zh-CN" ? "研究" : "Research", type: "group", children: ["/runs", "/seeds", "/optimization", "/formulas", "/data", "/operators"] },
+    { key: "research", label: locale === "zh-CN" ? "研究" : "Research", type: "group", children: ["/runs", "/seeds", "/optimization", "/formulas", "/logic", "/data", "/operators"] },
     { key: "results", label: locale === "zh-CN" ? "成果" : "Results", type: "group", children: ["/analysis", "/archive", "/submissions", "/submitted"] },
     { key: "system", label: locale === "zh-CN" ? "系统" : "System", type: "group", children: ["/settings"] },
   ].map(group => ({ ...group, type: "group" as const, children: group.children.map(key => {

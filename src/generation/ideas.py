@@ -1,9 +1,8 @@
 """Idea-driven exploration: economic hypotheses turned into formula variants.
 
-Each template states a hypothesis, the field profiles it accepts, and a fixed formula
-shape. Every (template, fields, window) combination is one variant; variants are
-validated with the same checks as random exploration and then sampled evenly by
-family, then by template. Nothing here touches the database or the platform.
+Presets retain their established expansion routines. Authored claims are mapped
+to fields and operators locally. Both paths use the same validation and rotate
+by family and logic. Nothing here touches the database or the platform.
 """
 from __future__ import annotations
 
@@ -14,9 +13,12 @@ from random import Random
 
 from generation.candidate import FormulaCandidate, exploration_candidate
 from generation.catalog import GenerationCatalog
+from generation.concepts import ConceptIndex
 from generation.field_profiles import FieldProfile, FieldProfileSet
+from generation.financial_logic import FinancialLogic, PRESETS as TEMPLATES, semantic_bodies
 from generation.formula import (
     Binary,
+    Call,
     Expression,
     Literal,
     Prefix,
@@ -53,14 +55,6 @@ _OPTION_BACKFILL_LOOKBACK = 5
 
 
 @dataclass(frozen=True, slots=True)
-class IdeaTemplate:
-    template_id: str
-    family: str
-    hypothesis: str
-    expand: Callable[[_FieldPool], Iterable[tuple[tuple[str, ...], int | None, str]]]
-
-
-@dataclass(frozen=True, slots=True)
 class IdeaVariant:
     template_id: str
     family: str
@@ -73,6 +67,7 @@ class IdeaVariant:
     # The same variant as written before fundamentals dropped ts_backfill, if different:
     # a variant tested in that form is not tested again.
     legacy_fingerprint: str | None = None
+    equivalent_fingerprint: str | None = None
 
     @property
     def formula(self) -> str:
@@ -87,6 +82,7 @@ class IdeaVariant:
 class IdeaVariantPool:
     variants: tuple[IdeaVariant, ...]
     exclusions: tuple[tuple[str, int], ...]
+    uses: tuple[tuple[str, int], ...] = ()
 
     def by_template(self) -> dict[str, tuple[IdeaVariant, ...]]:
         grouped: dict[str, list[IdeaVariant]] = defaultdict(list)
@@ -464,47 +460,83 @@ def _same_stem(left: str, right: str, left_role: str, right_role: str) -> bool:
     return left.replace(left_role, "\x00") == right.replace(right_role, "\x00")
 
 
-TEMPLATES: tuple[IdeaTemplate, ...] = (
-    IdeaTemplate("reversal", "price_action", "短期涨多的股票会回落", _reversal),
-    IdeaTemplate("mean_deviation", "price_action", "价格偏离近期均值过多会回归", _mean_deviation),
-    IdeaTemplate("momentum", "price_action", "中期趋势会延续（跳过最近一个月）", _momentum),
-    IdeaTemplate("price_volume", "price_action", "量价同向的上涨不可持续", _price_volume),
-    IdeaTemplate("low_vol", "price_action", "低波动、低贝塔的股票长期表现更好", _low_vol),
-    IdeaTemplate("intraday_position", "price_action", "收盘离当日高点越远，之后越容易反弹", _intraday_position),
-    IdeaTemplate("abnormal_volume", "price_action", "成交量异常放大的股票之后表现更好", _abnormal_volume),
-    IdeaTemplate("overnight_gap", "price_action", "开盘相对前收跳得太多，之后会回落", _overnight_gap),
-    IdeaTemplate("intraday_return", "price_action", "开盘到收盘的涨跌会部分回吐", _intraday_return),
-    IdeaTemplate("close_vs_vwap", "price_action", "收盘偏离当日均价，之后会回归", _close_vs_vwap),
-    IdeaTemplate("daily_range", "price_action", "日内振幅小的股票之后表现更好", _daily_range),
-    IdeaTemplate("share_turnover", "price_action", "换手率低的股票有流动性溢价", _share_turnover),
-    IdeaTemplate("year_high", "price_action", "价格接近一段时间的高点，之后更容易继续涨", _year_high),
-    IdeaTemplate("value", "valuation", "同样的基本面，价格越低越好", _value),
-    IdeaTemplate("forward_value", "valuation", "预期盈利相对价格越高越好", _forward_value),
-    IdeaTemplate("dividend_yield", "valuation", "股息率高的股票长期表现更好", _dividend_yield),
-    IdeaTemplate("quality", "quality", "资产回报率高的公司更好", _quality),
-    IdeaTemplate("accruals", "quality", "利润主要来自账面而非现金的公司更差", _accruals),
-    IdeaTemplate("fundamental_growth", "growth_financing", "基本面改善的公司更好", _fundamental_growth),
-    IdeaTemplate("issuance", "growth_financing", "增发越多越差，回购越多越好", _issuance),
-    IdeaTemplate("revision", "analyst", "分析师上调预期的股票会涨", _revision),
-    IdeaTemplate("dispersion", "analyst", "分析师分歧大意味着风险高", _dispersion),
-    IdeaTemplate("earnings_surprise", "analyst", "业绩超预期的股票之后继续上涨", _earnings_surprise),
-    IdeaTemplate("sentiment_shift", "alternative", "情绪相对自身常态的变化有信息", _sentiment_shift),
-    IdeaTemplate("option_signal", "alternative", "期权市场的看法领先股价", _option_signal),
-    IdeaTemplate("linked_momentum", "linked", "客户、供应商、竞争对手的涨跌会延迟传到股价", _linked_momentum),
-    IdeaTemplate("linked_gap", "linked", "关联公司涨了而自身没跟上，之后会补涨", _linked_gap),
-)
+_PRESET_EXPANSIONS = {
+    "reversal": _reversal,
+    "mean_deviation": _mean_deviation,
+    "momentum": _momentum,
+    "price_volume": _price_volume,
+    "low_vol": _low_vol,
+    "intraday_position": _intraday_position,
+    "abnormal_volume": _abnormal_volume,
+    "overnight_gap": _overnight_gap,
+    "intraday_return": _intraday_return,
+    "close_vs_vwap": _close_vs_vwap,
+    "daily_range": _daily_range,
+    "share_turnover": _share_turnover,
+    "year_high": _year_high,
+    "value": _value,
+    "forward_value": _forward_value,
+    "dividend_yield": _dividend_yield,
+    "quality": _quality,
+    "accruals": _accruals,
+    "fundamental_growth": _fundamental_growth,
+    "issuance": _issuance,
+    "revision": _revision,
+    "dispersion": _dispersion,
+    "earnings_surprise": _earnings_surprise,
+    "sentiment_shift": _sentiment_shift,
+    "option_signal": _option_signal,
+    "linked_momentum": _linked_momentum,
+    "linked_gap": _linked_gap,
+}
 COMBO_TEMPLATE_ID = "combo"
 COMBO_HYPOTHESIS = "两个独立想法叠加更稳"
 
 
 # --- Variant pool and batch planning -----------------------------------------------------
 
+def usable_profiles(catalog, profiles, enabled_field_ids):
+    return tuple(p for p in profiles.template_fields()
+                 if p.field_id in enabled_field_ids and _in_catalog(catalog, p.field_id))
+
+
+def _mapped_variants(template, pool, index, seen, exclusions):
+    for fields, window, options in semantic_bodies(pool, index, template.claim):
+        # Even when an operator is unavailable now, its previously tested form
+        # must still block the fallback. Never schedule an unvalidated alias.
+        outcome = None
+        keys = set()
+        for body, supported in options:
+            if len(options) > 1:
+                parsed = prepare_formula_logic(parse_formula(body).expression)
+                if parsed.is_valid:
+                    keys.add(formula_fingerprint(parsed.expression))
+            if outcome is not None or not supported:
+                continue
+            candidate = _prepare_expression(body, pool.catalog)
+            if isinstance(candidate, str):
+                exclusions[f"{template.template_id}:{candidate}"] += 1
+            else:
+                outcome = candidate
+        if outcome is None:
+            continue
+        fingerprint = formula_fingerprint(outcome)
+        keys.add(fingerprint)
+        if not seen.isdisjoint(keys):
+            exclusions[f"{template.template_id}:duplicate"] += 1
+            continue
+        seen.update(keys)
+        yield IdeaVariant(template.template_id, index.family(template.claim.concept), template.hypothesis,
+                          fields, window, outcome, reviewed=all(pool.by_id[f].tier == "reviewed" for f in fields),
+                          equivalent_fingerprint=next(iter(keys - {fingerprint}), None))
+
+
 def build_idea_variant_pool(
     catalog: GenerationCatalog,
     profiles: FieldProfileSet,
     *,
     enabled_field_ids: frozenset[str],
-    templates: tuple[IdeaTemplate, ...] = TEMPLATES,
+    templates: tuple[FinancialLogic, ...] = TEMPLATES,
 ) -> IdeaVariantPool:
     """Enumerate every legal variant over the enabled fields, in a stable order.
 
@@ -512,18 +544,21 @@ def build_idea_variant_pool(
     in the catalog with coverage. A variant that fails a check is skipped and counted;
     it never blocks other variants.
     """
-    usable = tuple(
-        profile for profile in profiles.template_fields()
-        if profile.field_id in enabled_field_ids and _in_catalog(catalog, profile.field_id)
-    )
+    usable = usable_profiles(catalog, profiles, enabled_field_ids)
     pool = _FieldPool(catalog, usable)
     legacy_pool = _FieldPool(catalog, usable, backfill_fundamentals=True)
     exclusions: Counter[str] = Counter()
     seen: set[str] = set()
     variants: list[IdeaVariant] = []
+    index = None
     for template in templates:
-        expanded = tuple(template.expand(pool))
-        legacy = tuple(template.expand(legacy_pool))
+        if template.claim:
+            index = index or ConceptIndex(usable)
+            variants.extend(_mapped_variants(template, pool, index, seen, exclusions))
+            continue
+        expand = _PRESET_EXPANSIONS[template.template_id]
+        expanded = tuple(expand(pool))
+        legacy = tuple(expand(legacy_pool))
         if len(legacy) != len(expanded):
             legacy = (None,) * len(expanded)
         for (field_ids, window, body), legacy_item in zip(expanded, legacy):
@@ -571,16 +606,28 @@ def plan_idea_batch(
     remaining: dict[str, dict[str, list[IdeaVariant]]] = defaultdict(dict)
     for template_id, variants in sorted(pool.by_template().items()):
         open_variants = [v for v in variants if v.fingerprint not in excluded_fingerprints
-                         and v.legacy_fingerprint not in excluded_fingerprints]
+                         and v.legacy_fingerprint not in excluded_fingerprints
+                         and v.equivalent_fingerprint not in excluded_fingerprints]
         random.shuffle(open_variants)
         # pop() draws reviewed fields first. Within each tier, try long revisions
         # before spending slots on the shorter windows, keeping their shuffled order.
-        open_variants.sort(key=lambda v: (v.reviewed, template_id == "revision" and v.window == 120))
+        if template_id.startswith("logic_"):
+            # Consume one implementation per field combination before repeating.
+            rounds = Counter()
+            def depth(v):
+                rounds[v.field_ids] += 1
+                return -rounds[v.field_ids]
+            open_variants.sort(key=depth)
+        else:
+            open_variants.sort(key=lambda v: (v.reviewed, template_id == "revision" and v.window == 120))
         if open_variants:
             remaining[variants[0].family][template_id] = open_variants
     family_order = [family for family in FAMILIES if family in remaining]
     random.shuffle(family_order)
-    template_turn = {family: 0 for family in family_order}
+    # Coverage is based only on past selections. Do not weight a logic by its results.
+    past = dict(pool.uses)
+    turns = Counter()
+    order = {key: random.random() for group in remaining.values() for key in group}
 
     chosen: list[IdeaCandidate] = []
     while len(chosen) < target_count and family_order:
@@ -588,9 +635,8 @@ def plan_idea_batch(
             if len(chosen) == target_count:
                 break
             templates = remaining[family]
-            template_ids = sorted(templates)
-            template_id = template_ids[template_turn[family] % len(template_ids)]
-            template_turn[family] += 1
+            template_id = min(templates, key=lambda key: (turns[key], past.get(key, 0), order[key]))
+            turns[template_id] += 1
             variant = templates[template_id].pop()
             if not templates[template_id]:
                 del templates[template_id]
@@ -636,11 +682,19 @@ def build_combo_variant(
     left, right = sorted(zip((first, second), signs, weights),
                          key=lambda item: item[0].fingerprint)
     (left_variant, left_sign, left_weight), (right_variant, right_sign, right_weight) = left, right
-    formula = (("-" if left_sign < 0 else "") + _weight_prefix(left_weight) + left_variant.formula
-               + ("-" if right_sign < 0 else "+") + _weight_prefix(right_weight)
-               + right_variant.formula)
+    # Apply the weight to the whole parent. A semantic signal may already
+    # contain a leading minus, a centered rank or a conditional product.
+    if left_sign < 0 and left_weight == 1 and not _rank_call(left_variant.expression):
+        left_prefix = "-1*"
+    else:
+        left_prefix = ("-" if left_sign < 0 else "") + _weight_prefix(left_weight)
+    formula = (f"{left_prefix}({left_variant.formula})"
+               + ("-" if right_sign < 0 else "+")
+               + f"{_weight_prefix(right_weight)}({right_variant.formula})")
     outcome = _prepare_expression(formula, catalog)
-    if isinstance(outcome, str):
+    if isinstance(outcome, str) or combo_parent_expressions(outcome) != (
+        left_variant.expression, right_variant.expression
+    ):
         return None
     return IdeaVariant(
         template_id=COMBO_TEMPLATE_ID, family="combo",
@@ -648,6 +702,10 @@ def build_combo_variant(
         field_ids=tuple(dict.fromkeys(left[0].field_ids + right[0].field_ids)), window=None,
         expression=outcome,
     )
+
+
+def _rank_call(term: Expression) -> bool:
+    return isinstance(term, Call) and term.operator == "rank"
 
 
 def _weight_prefix(weight: float) -> str:
@@ -686,8 +744,10 @@ def combo_parent_expressions(expression: Expression) -> tuple[Expression, Expres
         return None
 
     def unweighted(term: Expression) -> Expression:
-        if isinstance(term, Prefix) and term.operator == "-":
-            term = term.operand
+        # A bare minus on an outer rank is the pair's sign. On a semantic
+        # expression the minus may belong to the original signal itself.
+        if isinstance(term, Prefix) and term.operator == "-" and _rank_call(term.operand):
+            return term.operand
         if isinstance(term, Binary) and term.operator == "*":
             weight = term.left
             if isinstance(weight, Prefix) and weight.operator == "-":

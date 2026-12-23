@@ -440,15 +440,9 @@ def apply_backtest_poll_observation(
     raise ValueError("backtest_poll_observation_invalid")
 
 
-def apply_backtest_detail(
-    connection: sqlite3.Connection,
-    task_id: str,
-    detail: BacktestDetail,
-    *,
-    observed_at: str,
-) -> BacktestSnapshot:
+def backtest_result_record(task_id: str, detail: BacktestDetail) -> BacktestResultRecord:
     _require_text(detail.platform_alpha_id, "backtest_platform_alpha_id_missing")
-    result = BacktestResultRecord(
+    return BacktestResultRecord(
         task_id=task_id,
         sharpe=detail.sharpe,
         fitness=detail.fitness,
@@ -464,6 +458,16 @@ def apply_backtest_detail(
         checks=_result_checks(detail.checks),
         grade=detail.grade,
     )
+
+
+def apply_backtest_detail(
+    connection: sqlite3.Connection,
+    task_id: str,
+    detail: BacktestDetail,
+    *,
+    observed_at: str,
+) -> BacktestSnapshot:
+    result = backtest_result_record(task_id, detail)
     snapshot = _required_snapshot(connection, task_id)
     if snapshot.task.status == "completed":
         if snapshot.result != result:

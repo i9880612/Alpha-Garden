@@ -285,6 +285,28 @@ def test_combo_flips_negative_parents_and_keeps_formula_valid():
                             signs=(2, 1))
 
 
+@pytest.mark.parametrize("first", [
+    "rank(close)-0.5",
+    "-(rank(close)-0.5)",
+    "-(rank(close)-0.5)*ts_rank(volume,22)",
+    "rank(open)-0.5",
+])
+@pytest.mark.parametrize("sign,weight", [(1, 1), (-1, 1), (1, 1.3), (-1, 1.3)])
+def test_combined_semantic_signal_retains_exact_inputs(first, sign, weight):
+    from generation.ideas import IdeaVariant, combo_parent_expressions
+    from generation.parser import parse_formula
+
+    source = parse_formula(first).expression
+    a = IdeaVariant("logic_a", "price_action", "relative signal", analyze_formula(source).referenced_names,
+                    None, source)
+    b = IdeaVariant("logic_b", "quality", "other signal", ("income",), None,
+                    parse_formula("rank(income)").expression)
+    combo = build_combo_variant(a, b, _catalog(), signs=(sign, 1), weights=(weight, 1))
+    assert combo is not None
+    rebuilt = parse_formula(combo.formula).expression
+    assert set(combo_parent_expressions(rebuilt)) == {a.expression, b.expression}
+
+
 def test_combo_planning_pairs_independent_strong_parents_across_families():
     catalog = _catalog()
     t = _pool(catalog=catalog).by_template()

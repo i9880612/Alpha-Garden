@@ -1,4 +1,4 @@
-const consolePaths = new Set(["/", "/runs", "/formulas", "/submissions", "/settings", "/seeds", "/optimization", "/archive", "/submitted", "/data", "/operators", "/analysis"]);
+const consolePaths = new Set(["/", "/runs", "/formulas", "/submissions", "/settings", "/seeds", "/optimization", "/archive", "/submitted", "/logic", "/data", "/operators", "/analysis"]);
 
 export function consoleReturnPath(value: string | null) {
   try {

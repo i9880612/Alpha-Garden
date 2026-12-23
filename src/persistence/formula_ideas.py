@@ -72,6 +72,15 @@ def get_formula_idea(connection: sqlite3.Connection, task_id: str) -> FormulaIde
     return _record(row) if row is not None else None
 
 
+def idea_usage(connection: sqlite3.Connection, account_scope: str) -> dict[str, int]:
+    """Count previously attempted requests, independent of their outcome."""
+    from persistence.platform_retries import BACKTEST_ATTEMPTED_SQL
+    return dict(connection.execute(f"""
+        SELECT i.template_id, COUNT(*) FROM formula_ideas i JOIN backtest_tasks t USING(task_id)
+        WHERE t.account_scope=? AND {BACKTEST_ATTEMPTED_SQL} GROUP BY i.template_id
+    """, (account_scope,)))
+
+
 def list_formula_ideas(connection: sqlite3.Connection) -> tuple[FormulaIdeaRecord, ...]:
     return tuple(_record(row) for row in connection.execute(
         "SELECT task_id, template_id, family, field_ids_json, hypothesis "

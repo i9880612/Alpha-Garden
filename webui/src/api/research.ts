@@ -20,6 +20,7 @@ export interface ResearchMetrics {
   returns: number | null; drawdown: number | null; margin: number | null; pnl: number | null;
 }
 export interface FormulaDetail {
+  logic: { id: string; hypothesis: string } | null;
   summary: Formula; expression: string; settings: Record<string, unknown>; seed_promoted_at: string | null;
   mutation: { action: string; location: string; before: string; after: string } | null;
   result: (ResearchMetrics & { checks: Check[]; check_details_captured: boolean }) | null;

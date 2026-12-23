@@ -55,6 +55,13 @@ def build_parser() -> argparse.ArgumentParser:
     prune.add_argument("--vacuum", action="store_true", help="清理后立即执行 VACUUM 回收磁盘空间（仅可与 --apply 联用）。")
     vacuum = storage_commands.add_parser("vacuum", help="压缩空闲页并截断 WAL，释放可回收磁盘空间。")
     vacuum.add_argument("--database", type=Path, default=Path("data/alpha_garden.sqlite3"))
+    reuse = commands.add_parser("reuse-result", help="预检一条独立历史成果，指定 --apply 后复核平台并接回。")
+    reuse.add_argument("alpha_id")
+    reuse.add_argument("--source", type=Path, required=True, help="已审定结果所在的只读 SQLite 库。")
+    reuse.add_argument("--database", type=Path, default=Path("data/alpha_garden.sqlite3"))
+    reuse.add_argument("--env", type=Path, default=Path(".env"))
+    reuse.add_argument("--settings", type=Path, default=Path("config/backtest.default.json"))
+    reuse.add_argument("--apply", action="store_true", help="核对平台原结果并写入日常库，不回测、不提交。")
     sync = commands.add_parser("sync-submitted", help="全量读取已提交公式和 PnL，建立同账号 SC 基线；不导入种子。")
     sync.add_argument("--database", type=Path, default=Path("data/alpha_garden.sqlite3"))
     sync.add_argument("--env", type=Path, default=Path(".env"))
@@ -237,6 +244,22 @@ def run(argv: Sequence[str] | None = None) -> int:
         if arguments.storage_command == "prune" and arguments.vacuum and not arguments.apply:
             parser.error("--vacuum 只能与 --apply 一起使用。")
         return _storage(arguments)
+    if arguments.command == "reuse-result":
+        from execution.reuse import reuse_result
+        try:
+            state = reuse_result(arguments.database, arguments.source, alpha_id=arguments.alpha_id,
+                                 environment=arguments.env, settings=arguments.settings, apply=arguments.apply)
+        except WorldQuantRequestError as exc:
+            print(f"平台复核未完成，未接回。{exc.code} HTTP {exc.status_code}", file=sys.stderr)
+            return 1
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            reason = str(exc) if str(exc).startswith("reuse_") else type(exc).__name__
+            print(f"历史成果未接回。{reason}", file=sys.stderr)
+            return 1
+        print({"ready": "本地预检通过。未访问平台，未写入，使用 --apply 复核后接回。",
+               "existing": "该结果已存在，未重复接回。",
+               "imported": "平台复核通过，已接回 1 条独立种子。未发起回测或正式提交。"}[state])
+        return 0
     if arguments.command == "sync-operators":
         from execution.catalog_sync import refresh_operator_catalog
         try:

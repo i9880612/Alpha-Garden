@@ -412,6 +412,31 @@ class ConsoleReaderTests(unittest.TestCase):
         self.assertEqual(reader.dashboard_grades()["grades"], [])
         self.assertEqual(reader.dashboard_research()["manual_candidates"], 0)
 
+    def test_dashboard_caps_siblings_and_releases_cancelled_reservations(self):
+        from persistence.quality_research import record_quality_research_task
+
+        with open_database(self.database) as connection:
+            root = complete_candidate(connection, prepare_candidate(connection), sharpe=1.8)
+            synchronize_signal_seeds(connection)
+            for _ in range(5):
+                child = complete_candidate(connection, prepare_candidate(connection, parent=root))
+                record_quality_research_task(connection, task_id=child.task.task_id, root_task_id=root.task.task_id)
+            other = complete_candidate(connection, prepare_candidate(connection))
+            synchronize_signal_seeds(connection)
+            held = []
+            for parent in (child, other):
+                pending = prepare_candidate(connection, parent=parent, start=False)
+                record_quality_research_task(connection, task_id=pending.task.task_id,
+                                             root_task_id=parent.task.task_id if parent is other else root.task.task_id)
+                held.append(pending.task.task_id)
+        research = self.reader.dashboard_research()
+        self.assertEqual(research["optimization_parents"], 7)
+        self.assertEqual(research["optimization_attempts"], (80 - 5 - 1) + (20 - 1))
+        with open_database(self.database) as connection:
+            for task_id in held:
+                cancel_unsubmitted_backtest_task(connection, task_id, observed_at=FINISHED)
+        self.assertEqual(self.reader.dashboard_research()["optimization_attempts"], 75 + 20)
+
     def test_dashboard_grades_use_submitted_platform_records_and_preserve_unknown(self):
         from persistence.submissions import PlatformSubmittedAlphaRecord, record_platform_submitted_alphas
 

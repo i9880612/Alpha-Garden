@@ -84,7 +84,10 @@ const HomePage = () => {
     );
   const researchItems = [
     {
-      label: zh ? "剩余优化次数" : "Attempts remaining",
+      label: zh ? "优化额度上限" : "Optimization capacity",
+      hint: zh
+        ? "每个父代最多 20 次，同账号、同设置的同一谱系共享 80 次。已扣除已用和已排定的额度，实际可排数量还取决于候选和每轮限制。"
+        : "Up to 20 attempts per parent, sharing 80 per lineage for the same account and settings. Used and reserved slots are excluded. Candidates and per-cycle limits determine the actual batch size.",
       value: research.data?.optimization_attempts,
       tone: "blue",
     },
@@ -231,7 +234,13 @@ const HomePage = () => {
               <div className="ag-research-grid">
                 {researchItems.map((item) => (
                   <div key={item.label}>
-                    <span>{item.label}</span>
+                    {item.hint ? (
+                      <Tooltip title={item.hint} trigger={["hover", "focus"]}>
+                        <span tabIndex={0}>{item.label}</span>
+                      </Tooltip>
+                    ) : (
+                      <span>{item.label}</span>
+                    )}
                     <strong className={`is-${item.tone}`}>
                       {item.value?.toLocaleString() ?? "—"}
                     </strong>

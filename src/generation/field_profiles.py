@@ -43,6 +43,9 @@ class FieldProfile:
     synonym_group: str | None = None
     excluded: str | None = None
     note: str | None = None
+    # Reporting basis is distinct from how often a field updates. Recovered
+    # from the current catalog before metric normalization strips the suffix.
+    period: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.field_id, str) or not self.field_id.strip():
@@ -129,6 +132,14 @@ def load_field_profiles(path: Path) -> FieldProfileSet:
     return FieldProfileSet.from_profiles(_profile_from_entry(entry) for entry in entries)
 
 
+_PERIODS = (
+    ("TTM", re.compile(r"\b(?:ttm|12mm|trailing twelve months)\b", re.I)),
+    ("YTD", re.compile(r"\b(?:ytd|year[- ]to[- ]date)\b", re.I)),
+    ("annual", re.compile(r"\b(?:annual|annually|yearly)\b", re.I)),
+    ("quarterly", re.compile(r"\b(?:quarterly|single quarter)\b", re.I)),
+)
+
+
 def reconcile_field_profiles(
     profiles: FieldProfileSet,
     catalog_fields: Iterable[CatalogFieldInfo],
@@ -147,10 +158,13 @@ def reconcile_field_profiles(
     for field_id, info in sorted(signal_fields.items()):
         profile = profiles.get(field_id)
         if profile is None:
-            kept.append(profile_field_by_rules(info))
+            profile = profile_field_by_rules(info)
             added.append(field_id)
-        else:
-            kept.append(profile)
+        if info.description and (profile.kind == "fundamental" or (profile.kind or "").startswith("analyst_")):
+            periods = [name for name, pattern in _PERIODS if pattern.search(info.description)]
+            if periods:
+                profile = replace(profile, period="/".join(periods))
+        kept.append(profile)
     missing = tuple(sorted(set(profiles.profiles) - set(signal_fields)))
     return ReconciledFieldProfiles(
         profiles=FieldProfileSet.from_profiles(kept),

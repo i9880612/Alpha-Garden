@@ -1,0 +1,15 @@
+.logic-library { display: flex; flex-direction: column; gap: 18px; min-width: 0; }
+.logic-top { display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap; }
+.logic-top h4 { padding-bottom: 4px; }
+.logic-cell { display: grid; justify-items: start; gap: 3px; white-space: normal; overflow-wrap: anywhere; }
+.logic-cell .ant-typography { font-size: 12px; overflow-wrap: anywhere; }
+.logic-name { background: transparent; border: 0; font: inherit; font-weight: 600; cursor: pointer; padding: 0; text-align: start; }
+.logic-name:hover { text-decoration: underline; }
+.logic-editor .ant-form-item { margin-bottom: 16px; }
+.logic-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 0 14px; }
+.logic-example { padding: 14px; border: 1px solid; border-radius: 10px; }
+.logic-expression { font-family: Consolas, monospace; overflow-wrap: anywhere; }
+@media(max-width: 480px) {
+  .logic-grid { grid-template-columns: 1fr; }
+  .logic-top .ant-typography { text-wrap: pretty; }
+}

@@ -16,12 +16,13 @@ from execution.backtests import backtest_request_fingerprint
 from execution.catalog import load_generation_catalog
 from execution.combo_enhancement import load_combo_enhancement_leaves
 from execution.idea_planning import (
+    build_library_pool,
     field_relatives_from,
     load_combo_pool,
     load_enabled_field_profiles,
     no_field_relatives,
 )
-from generation.ideas import build_idea_variant_pool
+from persistence.logic_library import read_library
 from execution.direction import build_direction_candidates
 from execution.cycle_candidates import (
     OptimizationCandidatesExhausted,
@@ -212,9 +213,11 @@ def plan_automated_cycle(
             unavailable_note=("本轮模板名额由随机探索补齐，变异不做换字段" if idea_percent
                               else "本轮变异不做换字段"),
         )
-        idea_pool = build_idea_variant_pool(
-            catalog, enabled_profiles[0], enabled_field_ids=enabled_profiles[1],
-        ) if idea_percent and enabled_profiles is not None else None
+        library = {}
+        idea_pool = None
+        if idea_percent and enabled_profiles is not None:
+            library = read_library(database_path, run.account_scope)
+            idea_pool = build_library_pool(connection, run.account_scope, catalog, enabled_profiles, library)
         field_relatives = field_relatives_from(enabled_profiles) or no_field_relatives
         evidence_cutoff = _timestamp(created_at, "automated_cycle_created_at_invalid")
         historical_tasks = list_backtest_tasks(connection)
@@ -494,7 +497,8 @@ def plan_automated_cycle(
             direction_candidates=direction_candidates,
             idea_pool=idea_pool,
             idea_percent=idea_percent,
-            combo_pool=load_combo_pool(connection, account_scope=run.account_scope, retirement=retirement)
+            combo_pool=load_combo_pool(connection, account_scope=run.account_scope, retirement=retirement,
+                disabled=frozenset(key for key, (enabled, _) in library.items() if not enabled))
             if idea_pool is not None else None,
         )
         selected_candidates = candidate_plan.candidates

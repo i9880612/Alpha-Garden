@@ -6,11 +6,14 @@ import mimetypes
 import re
 import secrets
 import sqlite3
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from execution.console import ConsolePaths, ConsoleReader
+from execution.logic_library import library_page, preview_logic, save_logic
+from execution.logic_reports import REPORT_FORMATS, api_key, import_report
 from execution.qualified_candidates import shared_submission_plans
 from execution.console_jobs import ConsoleJobs
 from execution.console_series import ConsoleSeries
@@ -29,6 +32,7 @@ class ConsoleServer(ThreadingHTTPServer):
     def __init__(self, port, reader, *, read_only=False, assets=None):
         self.reader = reader
         self.jobs = ConsoleJobs(reader, read_only=read_only)
+        self.report_slot = threading.BoundedSemaphore(1)
         self.series = ConsoleSeries(reader, read_only=read_only)
         self.analysis = QualityDiagnosis(reader)
         self.csrf_token = secrets.token_urlsafe(32)
@@ -82,6 +86,15 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                 return self._json(403, {"error": "console_token_required"})
             if not write and parsed.path == "/api/events":
                 return self._events(parse_qs(parsed.query, keep_blank_values=True))
+            if write and parsed.path in {"/api/logic", "/api/logic/report"}:
+                if self.server.jobs.read_only:
+                    raise ValueError("console_read_only")
+                reader = self.server.reader
+                scope = reader.account_scope
+                if unquote(self.headers.get("X-Logic-Scope", "")) != scope:
+                    raise ValueError("console_logic_scope_changed")
+                if parsed.path == "/api/logic/report":
+                    return self._report(reader, scope, parse_qs(parsed.query))
             if write:
                 if self.headers.get_content_type() != "application/json" or self.headers.get("Transfer-Encoding"):
                     return self._json(400, {"error": "console_json_required"})
@@ -108,6 +121,8 @@ class ConsoleHandler(BaseHTTPRequestHandler):
                     if set(payload) != {"task_id"}:
                         raise ValueError("console_body_invalid")
                     return self._json(200, self.server.series.fetch(_identity(payload["task_id"]), parsed.path.rsplit("/", 1)[1]))
+                if parsed.path == "/api/logic":
+                    return self._json(200, save_logic(reader.paths, scope, payload))
                 if parsed.path == "/api/settings":
                     return self._json(200, self.server.jobs.save_settings(payload))
                 if parsed.path == "/api/jobs":
@@ -128,8 +143,34 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         except Exception as exc:
             return self._json(*_error_response(exc))
 
+    def _report(self, reader, scope, query):
+        ext = _query(query, "ext")
+        consent = self.headers.get("X-Confirm-Report")
+        if (self.headers.get_content_type() != "application/octet-stream" or self.headers.get("Transfer-Encoding")
+                or ext not in REPORT_FORMATS or consent not in {"extract", "retry"}):
+            raise ValueError("console_report_format")
+        limit = (8 if ext in {"txt", "md"} else 32) * 1024 * 1024
+        size = _positive_int(self.headers.get("Content-Length", "0"), maximum=limit)
+        if not self.server.report_slot.acquire(blocking=False):
+            raise ValueError("console_report_busy")
+        try:
+            self.connection.settimeout(120)
+            data = self.rfile.read(size)
+            if len(data) != size:
+                raise ValueError("console_report_format")
+            result = import_report(reader.paths, scope, ext, data, retry=consent == "retry")
+            return self._json(200, result)
+        finally:
+            self.server.report_slot.release()
+
     def _get(self, path, query):
         reader = self.server.reader
+        if path == "/api/logic":
+            scope = reader.account_scope
+            return {**library_page(reader.paths, scope), "scope": scope,
+                    "report_ready": bool(api_key(reader.paths.environment))}
+        if path == "/api/logic/preview":
+            return preview_logic(reader.paths, reader.account_scope, _identity(_query(query, "id")))
         if path == "/api/session":
             try:
                 account = reader.account_scope
@@ -247,7 +288,7 @@ class ConsoleHandler(BaseHTTPRequestHandler):
         target = (root / unquote(path).lstrip("/")).resolve()
         if not target.is_relative_to(root):
             return self._json(404, {"error": "not_found"})
-        if not target.is_file() and path in {"/", "/login", "/runs", "/formulas", "/submissions", "/settings", "/data", "/operators", "/analysis", "/seeds", "/optimization", "/archive", "/submitted"}:
+        if not target.is_file() and path in {"/", "/login", "/runs", "/formulas", "/submissions", "/settings", "/logic", "/data", "/operators", "/analysis", "/seeds", "/optimization", "/archive", "/submitted"}:
             target = root / "index.html"
         if not target.is_file():
             return self._json(404, {"error": "not_found"})

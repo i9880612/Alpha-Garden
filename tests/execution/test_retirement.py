@@ -40,6 +40,30 @@ def signal(c, text, *, parent=None, action="edit", template=None, account="group
     return complete_candidate(c, record_submission_accepted(c, key, remote_id="sim-" + key, observed_at=stamp))
 
 
+def test_weighted_semantic_combo_retires_only_its_actual_inputs(tmp_path):
+    from generation.ideas import IdeaVariant, build_combo_variant
+    from generation.parser import parse_formula
+    from tests.generation.test_ideas import _catalog
+
+    reader = make_console_reader(tmp_path)
+    with open_database(reader.paths.database) as c:
+        a = signal(c, "-(rank(close)-0.5)*ts_rank(volume,22)", template="logic_a")
+        b = signal(c, "rank(income)", template="value")
+        same_field = signal(c, "rank(close)", template="reversal")
+        left = IdeaVariant("logic_a", "price_action", "test", ("close", "volume"), None,
+                           parse_formula(a.task.formula).expression)
+        right = IdeaVariant("value", "valuation", "test", ("income",), None,
+                            parse_formula(b.task.formula).expression)
+        pair = build_combo_variant(left, right, _catalog(), weights=(1.3, 1.0))
+        assert pair is not None
+        winner = signal(c, pair.formula, template=COMBO_TEMPLATE_ID)
+        assert not load_retirement(c).task_ids
+        submit(c, winner)
+        closed = load_retirement(c).task_ids
+        assert {a.task.task_id, b.task.task_id, winner.task.task_id} == closed
+        assert same_field.task.task_id not in closed
+
+
 def test_grandchild_retires_both_siblings_and_closes_budgets_without_changing_usage(tmp_path):
     reader = make_console_reader(tmp_path)
     with open_database(reader.paths.database) as c:

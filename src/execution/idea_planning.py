@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 
 from evaluation.yearly import assess_yearly_stability
@@ -19,6 +20,7 @@ from generation.field_profiles import (
     reconcile_field_profiles,
 )
 from generation.formula import Expression
+from generation.financial_logic import PRESETS, parse_logic
 from generation.ideas import (
     COMBO_MIN_ABS_SHARPE,
     COMBO_TEMPLATE_ID,
@@ -31,7 +33,9 @@ from generation.ideas import (
 )
 from generation.parser import FormulaSyntaxError, parse_formula
 from persistence.backtests import list_backtest_yearly_stats
-from persistence.catalog import FieldCatalogContext, list_field_catalog
+from persistence.catalog import FieldCatalogContext, get_platform_catalog_sync, list_field_catalog
+from persistence.formula_ideas import idea_usage
+from persistence.logic_library import read_library
 from persistence.pnl import list_pnl_series
 
 FIELD_PROFILE_FILE_NAME = "field-profiles.json"
@@ -60,8 +64,22 @@ def load_idea_pool(
     )
     if loaded is None:
         return None
-    profiles, enabled = loaded
-    return build_idea_variant_pool(catalog, profiles, enabled_field_ids=enabled)
+    scope = get_platform_catalog_sync(connection).account_scope
+    return build_library_pool(connection, scope, catalog, loaded, read_library(database_path, scope))
+
+
+def build_library_pool(connection, scope, catalog, loaded, entries):
+    active = [rule for rule in PRESETS if entries.get(rule.template_id, (True, None))[0]]
+    for key, (enabled, definition) in entries.items():
+        if not enabled or definition is None:
+            continue
+        rule = parse_logic(definition["logic"])
+        if key != rule.template_id:
+            raise ValueError("logic_identity_conflict")
+        active.append(rule)
+    profiles, fields = loaded
+    pool = build_idea_variant_pool(catalog, profiles, enabled_field_ids=fields, templates=tuple(active))
+    return replace(pool, uses=tuple(idea_usage(connection, scope).items()))
 
 
 def load_enabled_field_profiles(
@@ -108,6 +126,7 @@ def load_combo_pool(
     *,
     account_scope: str,
     retirement: ResearchRetirement | None = None,
+    disabled: frozenset[str] = frozenset(),
 ) -> ComboPool:
     """Load eligible parents and recover attempted pairs from this account's template history."""
     rows = connection.execute(
@@ -161,7 +180,7 @@ def load_combo_pool(
         # cannot identify which backtest supplied the signal.
         by_expression[expression] = parent if expression not in by_expression else None
         stability = assess_yearly_stability(yearly_by_task.get(task_id), overall_sharpe=sharpe)
-        if task_id not in retired and (stability is None or stability.companion_stable):
+        if template_id not in disabled and task_id not in retired and (stability is None or stability.companion_stable):
             parents.append(parent)
 
     tried = []
