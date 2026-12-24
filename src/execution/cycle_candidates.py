@@ -28,7 +28,9 @@ from generation.ideas import (
 from generation.parser import FormulaSyntaxError, parse_formula
 from generation.combo_enhancement import ComboEnhancementLeaf
 from generation.decay_ladder import iter_decay_ladder_leaves
-from generation.polishing import POLISHING_FAMILIES, iter_window_mutation_leaves
+from generation.polishing import (
+    POLISHING_FAMILIES, SINGLE_WINDOW_MUTATION, WindowMutationLeaf, iter_window_mutation_leaves,
+)
 from generation.internal_edits import (
     iter_internal_edit_candidates,
     INTERNAL_EDIT_FAMILIES,
@@ -192,6 +194,8 @@ class ImprovementCandidatePool:
     candidates: tuple[ImprovementPoolCandidate, ...]
     family_usage: tuple[ImprovementFamilyUsage, ...]
     diagnosis: ParentDiagnosis | None = None
+    nearby_windows: tuple[FormulaCandidate, ...] = ()
+    window_attempts: int = 0
 
     @property
     def prescribed_families(self) -> tuple[str, ...]:
@@ -321,7 +325,9 @@ def build_improvement_candidate_pools(
                 group_candidates=group_candidates,
             )
         if windows:
-            leaves = chain(iter_window_mutation_leaves(parsed.expression, catalog), leaves)
+            leaves = chain(iter_window_mutation_leaves(
+                parsed.expression, catalog, include_nearby=sc_reference is None,
+            ), leaves)
         if stage == QUALIFIED_EVOLUTION_STAGE and enhancement_leaves:
             # Proven independent companions come first, best expected gain first.
             leaves = chain(enhancement_leaves.get(parent_task_id, ()), leaves)
@@ -381,6 +387,7 @@ def build_improvement_candidate_pools(
                 field_candidates=fields,
                 field_relatives=field_relatives,
             ))
+        nearby_windows: list[FormulaCandidate] = []
         for leaf in leaves:
             preference = _leaf_preference(leaf, diagnosis, stage, field_profiles)
             if preference is None:
@@ -445,15 +452,21 @@ def build_improvement_candidate_pools(
             )
             if assessed.rejection_reasons:
                 continue
-            if candidate.fingerprint in excluded_formula_fingerprints:
-                consumed_by_family[family] += 1
-                continue
             identity = _request_identity(
                 account_scope=parent.task.account_scope,
                 formula_fingerprint=candidate.fingerprint,
                 settings_json=parent.task.settings_json,
             )
             reserved_task = reserved_by_identity.get(identity)
+            # Alternatives must not increase capacity, claim another parent's
+            # request or affect family usage before allocation.
+            if isinstance(leaf, WindowMutationLeaf) and leaf.nearby:
+                if reserved_task is None and candidate.fingerprint not in excluded_formula_fingerprints:
+                    nearby_windows.append(candidate)
+                continue
+            if candidate.fingerprint in excluded_formula_fingerprints:
+                consumed_by_family[family] += 1
+                continue
             if (
                 reserved_task is not None
                 and reserved_task.status in BACKTEST_ACTIVE_STATUSES
@@ -506,17 +519,21 @@ def build_improvement_candidate_pools(
         # Trial history comes from saved task/mutation facts, not re-enumeration
         # of today's catalog. A missing field or a new run cannot reset it.
         unsubmitted_by_family: Counter[str] = Counter()
+        window_attempts = 0
         for family in SELF_CORRELATION_RESEARCH_FAMILIES:
             attempted_by_family.pop(family, None)
         for mutation in mutations:
             task = tasks_by_id.get(mutation.child_task_id)
             if (mutation.parent_task_id != parent_task_id
-                    or mutation.action not in SELF_CORRELATION_RESEARCH_FAMILIES
                     or task is None or task.account_scope != parent.task.account_scope
                     or task.settings_json != parent.task.settings_json
                     or backtest_was_cancelled_before_submission(task)):
                 continue
-            if task.was_attempted:
+            if mutation.action == SINGLE_WINDOW_MUTATION:
+                window_attempts += int(task.was_attempted)
+            elif mutation.action not in SELF_CORRELATION_RESEARCH_FAMILIES:
+                continue
+            elif task.was_attempted:
                 attempted_by_family[mutation.action] += 1
             elif task.status in BACKTEST_ACTIVE_STATUSES:
                 unsubmitted_by_family[mutation.action] += 1
@@ -526,6 +543,8 @@ def build_improvement_candidate_pools(
                 stage=stage,
                 settings=settings,
                 diagnosis=diagnosis,
+                nearby_windows=tuple(nearby_windows),
+                window_attempts=window_attempts,
                 candidates=tuple(ordered + second_swaps),
                 family_usage=tuple(
                     ImprovementFamilyUsage(
@@ -545,6 +564,44 @@ def build_improvement_candidate_pools(
             )
         )
     return tuple(pools)
+
+
+def _alternate_windows(
+    selected: tuple[CycleCandidate, ...], pools: dict[str, ImprovementCandidatePool],
+) -> tuple[CycleCandidate, ...]:
+    """Only replace existing window slots after all other choices are fixed."""
+    slots = [i for i, item in enumerate(selected) if item.candidate.change is not None
+             and item.candidate.change.action == SINGLE_WINDOW_MUTATION]
+    if not slots:
+        return selected
+    used = {item.candidate.fingerprint for item in selected}
+    turns: Counter[str] = Counter()
+    result = list(selected)
+    replaced = 0
+    for i in slots:
+        if len(slots) > 1 and replaced == len(slots) - 1:
+            break  # Keep at least one catalog edit in a multi-slot batch.
+        original = selected[i].candidate
+        assert original.parent_task_id and original.change
+        key = original.parent_task_id
+        pool = pools[key]
+        turn = sha256(key.encode()).digest()[0] + pool.window_attempts + turns[key]
+        turns[key] += 1
+        if turn % 2 == 0:
+            continue
+        # A linked edit records the enclosing ratio. Use a stable tie-break so
+        # the generator's shorter-first enumeration does not dictate direction.
+        choices = (item for item in pool.nearby_windows
+                   if item.fingerprint not in used and item.change and (
+                       item.change.location == original.change.location
+                       or original.change.location.startswith(item.change.location + ".")))
+        alternative = min(choices, key=lambda item: sha256(f"{key}|{item.fingerprint}".encode()).digest(),
+                          default=None)
+        if alternative is not None:
+            used.add(alternative.fingerprint)
+            result[i] = replace(selected[i], candidate=alternative)
+            replaced += 1
+    return tuple(result)
 
 
 def build_cycle_candidates(
@@ -649,7 +706,8 @@ def build_cycle_candidates(
         phase(cycle_number, 1, f"候选已选定，共 {len(initial_candidates)} 条")
         phase(cycle_number, 2, "公式筛选与回测计划冻结中...")
         return CycleCandidatePlan(
-            candidates=initial_candidates, exploration_backtest_count=exploration_backtest_count,
+            candidates=_alternate_windows(initial_candidates, pools_by_parent),
+            exploration_backtest_count=exploration_backtest_count,
             structural_evolution_backtest_count=source_allocation.structural_evolution_count,
             local_polishing_backtest_count=source_allocation.local_polishing_count,
             direction_validation_backtest_count=len(direction_candidates),
@@ -742,7 +800,7 @@ def build_cycle_candidates(
     if len(selected_candidates) != requested_backtest_count:
         raise ValueError("automated_cycle_source_allocation_incomplete")
     return CycleCandidatePlan(
-        candidates=selected_candidates,
+        candidates=_alternate_windows(selected_candidates, pools_by_parent),
         exploration_backtest_count=exploration_backtest_count,
         structural_evolution_backtest_count=(
             source_allocation.structural_evolution_count

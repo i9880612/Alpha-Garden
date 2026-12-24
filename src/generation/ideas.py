@@ -6,6 +6,7 @@ by family and logic. Nothing here touches the database or the platform.
 """
 from __future__ import annotations
 
+import math
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -780,7 +781,7 @@ def plan_combo_variants(
         return ()
     ranked = sorted(
         (parent for parent in parents
-         if abs(parent.sharpe) >= COMBO_MIN_ABS_SHARPE
+         if math.isfinite(parent.sharpe) and abs(parent.sharpe) >= COMBO_MIN_ABS_SHARPE
          and parent.variant.template_id != COMBO_TEMPLATE_ID),
         key=lambda parent: (-abs(parent.sharpe), parent.variant.fingerprint),
     )[:COMBO_PARENT_SHORTLIST]
@@ -815,9 +816,15 @@ def plan_combo_variants(
             if first.variant.family == second.variant.family or ideas[i] == ideas[j]:
                 continue
             correlation = _signed_correlation(first, second)
-            if correlation is None or correlation > COMBO_MAX_CORRELATION:
+            if correlation is None or not math.isfinite(correlation) or correlation > COMBO_MAX_CORRELATION:
                 continue
-            expected = (abs(first.sharpe) + abs(second.sharpe)) / (2.0 + 2.0 * correlation) ** 0.5
+            # Opposing signals can cancel exactly, or to within rounding error.
+            variance = 2.0 + 2.0 * correlation
+            if variance <= 1e-12:
+                continue
+            expected = (abs(first.sharpe) + abs(second.sharpe)) / variance ** 0.5
+            if not math.isfinite(expected):
+                continue
             repeated = frozenset((ideas[i], ideas[j])) in tried
             scored.append((repeated, -expected, i, j))
     scored.sort()
@@ -901,13 +908,18 @@ def _signed_correlation(first: ComboParent, second: ComboParent) -> float | None
     x = [first.daily_pnl[day] for day in days]
     y = [second.daily_pnl[day] for day in days]
     mean_x, mean_y = sum(x) / len(x), sum(y) / len(y)
-    sxx = sum((value - mean_x) ** 2 for value in x)
-    syy = sum((value - mean_y) ** 2 for value in y)
-    if sxx == 0 or syy == 0:
+    try:
+        sxx = sum((value - mean_x) ** 2 for value in x)
+        syy = sum((value - mean_y) ** 2 for value in y)
+    except OverflowError:
+        return None
+    # Even when neither variance is zero the product can underflow to zero.
+    product = sxx * syy
+    if product <= 0 or not math.isfinite(product):
         return None
     sxy = sum((a - mean_x) * (b - mean_y) for a, b in zip(x, y))
     sign = (1 if first.sharpe > 0 else -1) * (1 if second.sharpe > 0 else -1)
-    return sign * sxy / (sxx * syy) ** 0.5
+    return sign * sxy / product ** 0.5
 
 
 def _is_reviewed(profiles: FieldProfileSet, field_id: str) -> bool:

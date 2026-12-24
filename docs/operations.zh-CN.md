@@ -6,9 +6,21 @@
 
 ## Docker
 
-仓库根目录运行 `docker compose up -d --build --wait`。Windows 可双击 `start-docker.cmd`，脚本会检查 Docker Desktop 并在服务就绪后打开浏览器。初次构建需要访问 Docker Hub 和 npm。首次登录流程见[快速开始](../README.zh-CN.md#快速开始)。
+默认可直接拉取 GHCR 多架构预构建镜像（无需本机安装 Python、Node.js 或现编前端），在仓库根目录运行：
 
-- **访问**　默认仅发布到 `127.0.0.1:8787`。若端口冲突，先在 PowerShell 中执行 `$env:ALPHA_GARDEN_PORT = "18787"` 再启动，用 `http://127.0.0.1:18787` 访问。使用同一终端管理容器以保持端口配置一致。不要用 `--container` 在宿主机直接启动服务，它只用于容器内部监听。
+```sh
+docker compose up -d --wait
+```
+
+如需从本地源码自行构建镜像，可运行 `docker compose up -d --build --wait`（Windows 也可双击 `start-docker.cmd`，脚本会检查 Docker Desktop 并在服务就绪后打开浏览器）。首次登录流程见[快速开始](../README.zh-CN.md#快速开始)。
+
+- **访问与 VPS 挂机**　默认仅绑定到 `127.0.0.1:8787`，严禁将控制台端口直接暴露在公网。如部署在 Linux 服务器 / 云主机上 24 小时挂机，可在本地电脑通过 SSH 端口转发安全访问：
+
+  ```sh
+  ssh -L 8787:127.0.0.1:8787 user@your-vps-ip
+  ```
+
+  随后在本机浏览器打开 `http://127.0.0.1:8787`。若本机端口冲突，先设置 `$env:ALPHA_GARDEN_PORT = "18787"`（Linux/macOS 为 `export ALPHA_GARDEN_PORT=18787`）再启动。不要用 `--container` 在宿主机直接启动服务，它只用于容器内部监听。
 - **状态**　`docker compose ps` 显示容器状态，`docker compose logs --tail 60 web` 查看启动日志。健康检查只验证本地网页服务。BRAIN 账号认证和同步由登录后的页面单独显示。未完成时使用相同邮箱重试，保留已经下载的目录分页。
 - **持久化**　命名卷挂载在 `/app/state`，包括 `data/` 下的 SQLite 研究库和金融逻辑库、`config/` 下的运行设置及凭据文件 `.env`。同步成功前不会启用新凭据。Docker 管理员能读取卷内文件。不要上传数据卷、泄露日志或公开服务端口。已有本地安装独立保留，不要让两个实例同时操作同一账号或研究库。
 - **更新和停止**　先在运行中心暂停任务，等当前请求结束。更新仓库后再次运行启动命令，已有数据卷继续使用。用 `docker compose stop` 暂停服务，`docker compose start` 恢复服务。移除容器保留数据用 `docker compose down`。删除数据卷会清除该实例的账号、设置和研究记录。
@@ -31,12 +43,14 @@
 | 预览 / 清理旧失败 PnL 并压缩 | `alpha-garden storage prune --dry-run / --apply` | 否 |
 | 压缩空闲页与截断 WAL | `alpha-garden storage vacuum` | 否 |
 | 启动网页控制台 | `alpha-garden web [--read-only]` | 按操作 |
+| 启动本地 MCP stdio 服务 | `alpha-garden mcp [--read-only]` | 否 |
 
 ---
 
 ## 场景 1：首次初始化与基线同步
 
 1. **建库与目录同步**：运行 `alpha-garden init`。字段下载每页都会暂存，中途断网用原参数重跑即可接续；全部校验通过后才整体生效，不污染旧目录。
+   - **冷启动自动字段画像**：如果本机尚未手工准备 `data/field-profiles.json`，引擎与金融逻辑库会自动按内置规则（`profile_field_by_rules`）对已同步目录做首轮画像，开箱即可启用预设想法模板与字段替换变异。
 2. **建立已提交基线**：运行 `alpha-garden sync-submitted` 分页拉取当前账号全部已提交公式（含隐藏与停用历史）和 PnL。
    - **硬前提**：未完成全量同步的账号不能启动或恢复研究（确认零提交的新账号可直接冷启动）。
    - **账号隔离**：保持 `.env` 中的 `WQB_ACCOUNT_SCOPE` 与实际登录账号一一对应，不要混用。
@@ -88,6 +102,14 @@ alpha-garden storage prune --apply --retention-days 30 --vacuum
 - **提交结果未知**　确认请求遇到权限或认证拒绝、重试次数用尽，或下次允许读取的时间超出本轮等待上限时，停止等待并保留未决记录和平台冷却时间。恢复时只查询结果。平台明确返回检查失败后才能按该检查拒绝处理。
 - **平台同义归并**：平台若因字段别名把新公式归入既有 Alpha，任务直接记为 `platform_duplicate_alpha` 结束，不再反复查询。
 - **运行保护上限**：单次连续失败、总请求错误与等待超时由 `config/` 中的 `maxConsecutiveFailures`、`maxRequestFailures`、`maxPendingSeconds` 控制，可在网页「运行设置」中调整。
+
+## 场景 6：MCP Server 与 AI Agent 接入
+
+仓库内置零第三方依赖的 stdio MCP Server（`alpha-garden mcp`）和便携技能定义 [skills/alpha-garden/SKILL.md](../skills/alpha-garden/SKILL.md)，支持 OpenAI Codex、Cursor、Windsurf、Gemini CLI、Antigravity 等通用 MCP 客户端。
+
+- **严格权限边界**：MCP 仅暴露 **11 个本地工具**（研究概览、目录检索、公式列表与详情、种子查询、质量诊断、FASTEXPR 语法与选股风控校验、本地 SC 冲突检测，以及金融逻辑库列表/预览/写入），**不提供任何平台回测或正式提交工具**。
+- **只读分析**：加上 `--read-only` 后会关闭逻辑库写入；若只分析脱敏或导出的数据库而无 `.env`，服务会自动从已同步目录读取 `account_scope`。
+- **与研究主流程衔接**：AI Agent 提出新假设并通过 `save_financial_logic` / `validate_formula` 预检后，仍由用户通过 `alpha-garden run` 或网页控制台授权执行回测与提交。
 
 ---
 

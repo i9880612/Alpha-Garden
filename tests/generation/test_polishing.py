@@ -128,6 +128,49 @@ class SingleWindowMutationTests(unittest.TestCase):
             {"formula.arguments[0].arguments[1]"},
         )
 
+    def test_neighbors_keep_original_options_and_avoid_fill_zero_and_duplicate_edits(self):
+        for days, expected in ((1, {2}), (5, {4, 6}), (6, {7}), (15, {13, 17}),
+                               (22, {20, 24}), (66, {59, 73}), (250, {225, 275})):
+            with self.subTest(days=days):
+                expr = parse_formula(f"rank(ts_mean(ts_backfill(close,22),d={days}))").expression
+                original = tuple(iter_window_mutation_leaves(expr, self.catalog))
+                options = tuple(iter_window_mutation_leaves(expr, self.catalog, include_nearby=True))
+                self.assertEqual(options[:len(original)], original)
+                self.assertEqual(len({v.leaf_id for v in options}), len(options))
+                self.assertEqual({render_formula(v.expression) for v in options if v.nearby},
+                                 {f"rank(ts_mean(ts_backfill(close,22),d={n}))" for n in expected})
+        fill = parse_formula("rank(ts_backfill(close,22))").expression
+        self.assertFalse(list(iter_window_mutation_leaves(fill, self.catalog, include_nearby=True)))
+
+    def test_neighbors_preserve_the_economic_period_inside_compound_formulas(self):
+        from tests.generation.test_ideas import _catalog
+
+        cases = [
+            ("ts_delay(close,5)/ts_delay(close,65)-1",
+             ["ts_delay(close,5)/ts_delay(close,59)-1", "ts_delay(close,5)/ts_delay(close,71)-1"]),
+            ("-(close-ts_mean(close,66))/ts_std_dev(close,66)",
+             [f"-(close-ts_mean(close,{d}))/ts_std_dev(close,{d})" for d in (59, 73)]),
+            ("ts_delta(ts_backfill(close,lookback=22),120)/ts_mean(abs(ts_backfill(close,lookback=22)),121)",
+             [f"ts_delta(ts_backfill(close,lookback=22),{d})/ts_mean(abs(ts_backfill(close,lookback=22)),{d+1})"
+              for d in (108, 132)]),
+        ]
+        for body, expected in cases:
+            with self.subTest(body=body):
+                parent = parse_formula(f"rank({body})+rank(open)").expression
+                options = tuple(iter_window_mutation_leaves(parent, _catalog(), include_nearby=True))
+                self.assertEqual({render_formula(v.expression) for v in options if v.nearby},
+                                 {f"rank({term})+rank(open)" for term in expected})
+                self.assertTrue(any(not v.nearby for v in options))
+
+    def test_identical_periods_for_unrelated_inputs_are_not_linked(self):
+        from tests.generation.test_ideas import _catalog
+
+        expr = parse_formula("rank((close-ts_mean(close,66))/ts_std_dev(open,66))").expression
+        neighbors = {render_formula(v.expression) for v in iter_window_mutation_leaves(
+            expr, _catalog(), include_nearby=True) if v.nearby}
+        self.assertEqual(len(neighbors), 4)
+        self.assertTrue(all(text.count(",66)") == 1 for text in neighbors))
+
     def test_integer_parameter_equal_to_window_value_is_not_modified(self) -> None:
         expression = parse_formula("rank(sample_int(close,22))").expression
 

@@ -135,13 +135,27 @@ class IdeaPoolLoadingTests(unittest.TestCase):
             catalog = load_generation_catalog(connection, CONTEXT, account_scope=ACCOUNT)
             return load_idea_pool(connection, self.database_path, catalog, CONTEXT, cycle_number=3)
 
-    def test_missing_or_broken_profile_file_hands_the_share_back_without_failing(self):
+    def test_missing_profile_file_auto_profiles_catalog_by_rules(self):
+        with self.assertLogs(LOGGER_NAME, logging.INFO) as logs:
+            pool = self._load()
+        self.assertIsNotNone(pool)
+        self.assertIn("已按规则画像启用", logs.output[0])
+        self.assertEqual(set(pool.by_template()),
+                         {"reversal", "mean_deviation", "momentum", "price_volume", "low_vol",
+                          "abnormal_volume", "close_vs_vwap"})
+
+        with open_database(self.database_path) as connection:
+            connection.execute("UPDATE platform_fields SET dataset_id = 'custom_unknown'")
+            connection.commit()
+        with self.assertLogs(LOGGER_NAME, logging.INFO) as empty_logs:
+            self.assertIsNone(self._load())
+        self.assertIn("随机探索补齐", empty_logs.output[0])
+
+    def test_broken_profile_file_hands_the_share_back_without_failing(self):
+        field_profiles_path(self.database_path).write_text("{not json", encoding="utf-8")
         with self.assertLogs(LOGGER_NAME, logging.INFO) as logs:
             self.assertIsNone(self._load())
         self.assertIn("随机探索补齐", logs.output[0])
-        field_profiles_path(self.database_path).write_text("{not json", encoding="utf-8")
-        with self.assertLogs(LOGGER_NAME, logging.INFO):
-            self.assertIsNone(self._load())
 
     def test_reviewed_fields_build_price_templates(self):
         write_profiles(self.database_path, _ALL_REVIEWED)
@@ -216,7 +230,8 @@ class IdeaRunAndBatchTests(unittest.TestCase):
             return load_idea_pool(connection, self.database_path, catalog, CONTEXT, cycle_number=1)
 
     def test_missing_profile_file_does_not_block_a_run(self):
-        # Each cycle then hands the template share back to random exploration.
+        # Missing field-profiles.json falls back to rule-based profiling when possible,
+        # or hands the template share back to random exploration if nothing matches.
         prepared = self._prepare_run(90)
         with open_database(self.database_path) as connection:
             self.assertEqual(get_run_idea_percent(connection, prepared.run_id), 90)

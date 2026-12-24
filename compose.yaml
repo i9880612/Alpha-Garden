@@ -1,6 +1,7 @@
 name: alpha-garden
 services:
   web:
+    image: ${ALPHA_GARDEN_IMAGE:-ghcr.io/i9880612/alpha-garden:latest}
     build: .
     init: true
     read_only: true

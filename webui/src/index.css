@@ -117,6 +117,8 @@
 }
 
 .ag-console-sider {
+  --ag-menu-row: 44px;
+  --ag-menu-gap: 8px;
   overflow: hidden;
   transition: width 0.36s cubic-bezier(0.22, 1, 0.36, 1), min-width 0.36s cubic-bezier(0.22, 1, 0.36, 1), max-width 0.36s cubic-bezier(0.22, 1, 0.36, 1), flex-basis 0.36s cubic-bezier(0.22, 1, 0.36, 1), background 2s cubic-bezier(0.22, 1, 0.36, 1), background-color 2s cubic-bezier(0.22, 1, 0.36, 1), border-color 2s cubic-bezier(0.22, 1, 0.36, 1) !important;
   will-change: width, min-width, max-width, flex-basis;
@@ -130,10 +132,16 @@
 
 @media (min-width: 769px) {
   .ag-console-sider {
+    --ag-menu-row: clamp(32px, 5dvh, 44px);
+    --ag-menu-gap: clamp(2px, 2dvh - 12px, 8px);
     position: sticky;
     top: 0;
     height: 100dvh;
     align-self: flex-start;
+  }
+
+  .ag-console-sider .ant-menu-item-group-title {
+    padding-block: var(--ag-menu-gap);
   }
 }
 
@@ -256,16 +264,14 @@
   background: transparent !important;
 }
 
-.ant-menu-dark.ant-menu-inline .ant-menu-item,
-.ant-menu-dark.ant-menu-inline .ant-menu-submenu-title,
-.ant-menu-light.ant-menu-inline .ant-menu-item,
-.ant-menu-light.ant-menu-inline .ant-menu-submenu-title {
+.ag-console-sider .ant-menu-item,
+.ag-console-sider .ant-menu-submenu-title {
   width: calc(100% - 24px) !important;
-  height: 44px !important;
-  margin: 8px 12px !important;
+  height: var(--ag-menu-row) !important;
+  margin: var(--ag-menu-gap) 12px !important;
   padding-left: 20px !important;
   border-radius: 7px !important;
-  line-height: 44px !important;
+  line-height: var(--ag-menu-row) !important;
 }
 
 .ant-menu-dark.ant-menu-inline .ant-menu-sub.ant-menu-inline,

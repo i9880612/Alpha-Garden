@@ -45,17 +45,39 @@ class WindowMutationLeaf:
     family: str
     expression: Expression
     change: WindowMutationChange
+    nearby: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class _WindowSite:
     path: _Path
     value: int
+    # For a coupled parameter the edit covers the whole ratio. Each path
+    # inside the ratio gets the new period plus its own fixed offset.
+    ratio: Binary | None = None
+    offsets: tuple[tuple[_Path, int], ...] = ()
+
+    def edit(self, value: int) -> Expression:
+        if self.ratio is None:
+            return Literal(str(value), "integer")
+        result: Expression = self.ratio
+        for path, offset in self.offsets:
+            result = _replace_at(result, path, Literal(str(value + offset), "integer"))
+        return result
+
+
+def _neighbors(days: int) -> tuple[int, ...]:
+    if days <= 0:
+        return ()
+    step = max(1, (days + 5) // 10)
+    return tuple(n for n in (days - step, days + step) if n > 0)
 
 
 def iter_window_mutation_leaves(
     expression: Expression,
     catalog: GenerationCatalog,
+    *,
+    include_nearby: bool = False,
 ) -> Iterator[WindowMutationLeaf]:
     if not isinstance(catalog, GenerationCatalog):
         raise ValueError("polishing_catalog_invalid")
@@ -71,36 +93,78 @@ def iter_window_mutation_leaves(
     if not windows:
         return
     used_fingerprints: set[str] = set()
-    for site in _window_sites(expression, catalog):
-        for replacement in windows:
-            if replacement == site.value:
-                continue
-            transformed = _replace_at(
-                expression,
-                site.path,
-                Literal(str(replacement), "integer"),
-            )
-            prepared = _prepare_leaf(transformed, catalog)
-            if prepared is None:
-                continue
-            fingerprint = formula_fingerprint(prepared)
-            if fingerprint in used_fingerprints:
-                continue
-            used_fingerprints.add(fingerprint)
-            yield WindowMutationLeaf(
-                leaf_id=f"{SINGLE_WINDOW_MUTATION}:{fingerprint}",
-                formula_fingerprint=fingerprint,
-                family=SINGLE_WINDOW_MUTATION,
-                expression=prepared,
-                change=WindowMutationChange(
-                    location=_render_location(site.path),
-                    before=str(site.value),
-                    after=str(replacement),
-                ),
-            )
+    # Generate catalog edits first so an identical neighbor never gets two
+    # places. SC repair verification deliberately uses only the catalog.
+    for nearby in ((False, True) if include_nearby else (False,)):
+        for site in _window_sites(expression, catalog, linked=nearby):
+            choices = _neighbors(site.value) if nearby else windows
+            for value in choices:
+                if value == site.value or (nearby and site.ratio is None and value in windows):
+                    continue
+                replacement = site.edit(value)
+                transformed = _replace_at(expression, site.path, replacement)
+                prepared = _prepare_leaf(transformed, catalog)
+                if prepared is None:
+                    continue
+                fingerprint = formula_fingerprint(prepared)
+                if fingerprint in used_fingerprints:
+                    continue
+                used_fingerprints.add(fingerprint)
+                yield WindowMutationLeaf(
+                    leaf_id=f"{SINGLE_WINDOW_MUTATION}:{fingerprint}",
+                    formula_fingerprint=fingerprint,
+                    family=SINGLE_WINDOW_MUTATION,
+                    expression=prepared,
+                    change=WindowMutationChange(
+                        location=_render_location(site.path),
+                        before=render_formula(site.ratio) if site.ratio else str(site.value),
+                        after=render_formula(replacement),
+                    ),
+                    nearby=nearby,
+                )
 
 
 _FILL_OPERATORS = frozenset({"ts_backfill", "group_backfill"})
+
+
+def _paired_period(ratio: Binary, catalog: GenerationCatalog, path: _Path) -> _WindowSite | None:
+    """Recognize a template locally, even inside an unrelated outer expression."""
+    left, right = ratio.left, ratio.right
+    left_path: _Path = ("left",)
+    if isinstance(left, Prefix) and left.operator == "-":
+        left, left_path = left.operand, left_path + ("operand",)
+    deviation = isinstance(left, Binary) and left.operator == "-"
+    if deviation:
+        source = left.left
+        left, left_path = left.right, left_path + ("right",)
+    if not isinstance(left, Call) or not isinstance(right, Call):
+        return None
+    # Bind only actual window arguments, preserving named argument positions.
+    periods = []
+    for call, prefix in ((left, left_path), (right, ("right",))):
+        operator = catalog.operator(call.operator)
+        if operator is None or len(call.arguments) != 2:
+            return None
+        bound = _bind_arguments(call, operator)
+        if len(bound) != 2 or {p.kind for p, _, _ in bound} != {"expr", "window"}:
+            return None
+        series, = (arg for p, arg, _ in bound if p.kind == "expr")
+        (days, index), = ((_integer_value(arg), i) for p, arg, i in bound if p.kind == "window")
+        if days is None or days <= 0:
+            return None
+        periods.append((series, days, prefix + (index,)))
+    (x, a, first), (y, b, second) = periods
+    if deviation:
+        if (left.operator, right.operator) == ("ts_mean", "ts_std_dev") and x == y == source and a == b:
+            return _WindowSite(path, a, ratio, ((first, 0), (second, 0)))
+    elif left.operator == right.operator == "ts_delay" and x == y and a < b:
+        # Momentum keeps its skip and varies only the measured span.
+        return _WindowSite(path, b - a, ratio, ((second, a),))
+    elif ((left.operator, right.operator) == ("ts_delta", "ts_mean") and b == a + 1
+          and isinstance(y, Call) and y.operator == "abs" and len(y.arguments) == 1
+          and y.arguments[0].value == x):
+        return _WindowSite(path, a, ratio, ((first, 0), (second, 1)))
+    return None
 
 
 def _window_sites(
@@ -108,6 +172,7 @@ def _window_sites(
     catalog: GenerationCatalog,
     *,
     path: _Path = (),
+    linked: bool = False,
 ) -> Iterator[_WindowSite]:
     if isinstance(expression, Call):
         operator = catalog.operator(expression.operator)
@@ -127,18 +192,26 @@ def _window_sites(
                 argument.value,
                 catalog,
                 path=path + (index,),
+                linked=linked,
             )
         return
     if isinstance(expression, Binary):
+        if linked and expression.operator == "/":
+            paired = _paired_period(expression, catalog, path)
+            if paired is not None:
+                yield paired
+                return
         yield from _window_sites(
             expression.left,
             catalog,
             path=path + ("left",),
+            linked=linked,
         )
         yield from _window_sites(
             expression.right,
             catalog,
             path=path + ("right",),
+            linked=linked,
         )
         return
     if isinstance(expression, Prefix):
@@ -146,6 +219,7 @@ def _window_sites(
             expression.operand,
             catalog,
             path=path + ("operand",),
+            linked=linked,
         )
 
 

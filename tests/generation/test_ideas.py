@@ -307,6 +307,46 @@ def test_combined_semantic_signal_retains_exact_inputs(first, sign, weight):
     assert set(combo_parent_expressions(rebuilt)) == {a.expression, b.expression}
 
 
+def test_exactly_opposite_combo_does_not_block_other_pairs():
+    catalog = _catalog()
+    templates = _pool(catalog=catalog).by_template()
+
+    def parent(key, pattern):
+        pnl = {(str(i), str(i + 1)): pattern[i % len(pattern)] for i in range(256)}
+        return ComboParent(templates[key][0], 1.2, pnl)
+
+    a = parent("reversal", (-12, 14))
+    b = parent("quality", (14, -12))
+    c = parent("value", (-12, -12, 14, 14))
+    expected = {plan_combo_variants(pair, catalog)[0].fingerprint for pair in ((a, c), (b, c))}
+    actual = plan_combo_variants((a, b, c), catalog, limit=2)
+    assert len(actual) == 2
+    assert {v.fingerprint for v in actual} == expected
+
+
+@pytest.mark.parametrize("scale", [1e-100, 1e160, float('nan'), float('inf')])
+def test_bad_pnl_scale_does_not_cancel_other_candidates(scale):
+    catalog = _catalog()
+    t = _pool(catalog=catalog).by_template()
+    good = (_parent(t["quality"][0], 1.3, 0.11), _parent(t["value"][0], 1.2, 0.53))
+    expected, = plan_combo_variants(good, catalog)
+    others = [_parent(t[k][0], 1.1, wave) for k, wave in (("reversal", .81), ("revision", .47))]
+    scaled = [replace(p, daily_pnl={day: scale * v for day, v in p.daily_pnl.items()}) for p in others]
+    assert expected in plan_combo_variants((*scaled, *good), catalog)
+
+
+@pytest.mark.parametrize("rho,allowed", [
+    (-1.0000000000000002, False), (-1 + 1e-14, False), (float("nan"), False),
+    (float("-inf"), False), (float("inf"), False), (-0.4, True), (0.5, True), (0.51, False),
+])
+def test_combo_only_scores_well_defined_pairs(monkeypatch, rho, allowed):
+    catalog = _catalog()
+    t = _pool(catalog=catalog).by_template()
+    parents = [_parent(t[name][0], 1.2, wave) for name, wave in (("value", 0.1), ("quality", 0.6))]
+    monkeypatch.setattr("generation.ideas._signed_correlation", lambda a, b: rho)
+    assert bool(plan_combo_variants(parents, catalog)) is allowed
+
+
 def test_combo_planning_pairs_independent_strong_parents_across_families():
     catalog = _catalog()
     t = _pool(catalog=catalog).by_template()

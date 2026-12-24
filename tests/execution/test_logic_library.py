@@ -155,3 +155,15 @@ def test_later_catalog_mapping_keeps_identity_and_requires_explicit_enable(resea
     assert import_report(paths, SCOPE, "txt", b"synthetic")["duplicate"] == 1
     assert list(read_library(paths.database, SCOPE)) == [key]
     assert library_page(paths, SCOPE)["items"][0]["evidence"] == ["来源一"]
+
+
+def test_logic_library_works_on_cold_start_without_profile_file(research):
+    paths = research.paths
+    fixture.field_profiles_path(paths.database).unlink()
+    page = library_page(paths, SCOPE)
+    reversal = next(item for item in page["items"] if item["template_id"] == "reversal")
+    assert reversal["available"]
+    assert page["concepts"]
+    preview = preview_logic(paths, SCOPE, "reversal")
+    assert preview["status"] == "ready"
+    assert preview["examples"]

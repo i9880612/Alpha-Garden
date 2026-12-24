@@ -620,6 +620,87 @@ class ImprovementCandidatePoolTests(unittest.TestCase):
             "ts_delta(close/open,22)",
         )
 
+    def _window_plan(self, pool, slots=1, *, direction=()):
+        requests = (SignalImprovementAllocation(
+            root_task_id="root", parent_task_id=pool.parent_task_id, stage=pool.stage,
+            sc_risk_state="acceptable", target=None, candidate_family=SINGLE_WINDOW_MUTATION,
+        ),) * slots
+        total = slots + len(direction)
+        allocation = BacktestSourceAllocation(
+            requested_count=total, minimum_exploration_count=0, exploration_count=0,
+            structural_evolution_count=0, local_polishing_count=slots if pool.stage == LOCAL_POLISHING_STAGE else 0,
+            signal_improvements=requests, direction_validation_count=len(direction), reason="signal_improvement_attempts",
+        )
+        return build_cycle_candidates(
+            self.catalog, self.policy, cycle_number=1, requested_generation_count=total,
+            requested_backtest_count=total, exploration_seed_attempt_multiplier=4, seed_start=0,
+            source_allocation=allocation, improvement_pools=(pool,), direction_candidates=direction,
+            exploration_field_candidates=("close", "open"), group_candidates=(), existing_formulas=(),
+        ).candidates
+
+    def test_window_slots_alternate_across_runs_and_do_not_expand_capacity(self):
+        self.catalog = replace(self.catalog, windows=tuple(WindowDefinition(n, str(n)) for n in (5, 22, 66, 120)))
+        parent = self._parent_snapshot("window-parent", "rank(ts_mean(close,22))")
+        parent = replace(parent, result=replace(parent.result, grade="EXCELLENT"))
+        key = parent.task.task_id
+
+        def plan(history=(), parent_id=key):
+            return self._pools(
+                eligible_parent_task_ids=(key,), completed_by_task_id={key: parent},
+                stage=QUALIFIED_EVOLUTION_STAGE, reserved_tasks=history,
+                mutations=tuple(BacktestMutationRecord(
+                    task.task_id, parent_id, SINGLE_WINDOW_MUTATION, "formula.arguments[0].arguments[1]",
+                    "22", task.formula.split(",")[-1].rstrip(")")) for task in history),
+            )[0]
+
+        initial = plan()
+        self.assertEqual(sum(x.family == SINGLE_WINDOW_MUTATION for x in initial.candidates), 3)
+        first, second = self._window_plan(initial, 2)
+        self.assertEqual(self._window_plan(initial), (first,))
+        self.assertEqual({x.quality_root_task_id for x in (first, second)}, {"root"})
+        self.assertEqual({x.settings for x in (first, second)}, {self.settings})
+        self.assertEqual({x.candidate.parent_task_id for x in (first, second)}, {key})
+        near = {"20", "24"}
+        self.assertEqual(sum(x.candidate.change.after in near for x in (first, second)), 1)
+        child = self._task_record(
+            task_id="tried", formula=first.candidate.formula, formula_fingerprint=first.candidate.fingerprint,
+            account_scope=parent.task.account_scope, settings_json=self.settings_json, status="completed",
+        )
+        original_is_near = first.candidate.change.after in near
+        for task in (child, replace(child, submission_started_at=None, platform_error_at=child.finished_at)):
+            next_slot, = self._window_plan(plan((task,)))
+            self.assertNotEqual(next_slot.candidate.change.after in near, original_is_near)
+            self.assertNotEqual(next_slot.candidate.fingerprint, first.candidate.fingerprint)
+        cancelled = replace(child, status="failed", failure_code="automated_run_stopped_before_submission",
+                            remote_id=None, platform_alpha_id=None, submission_started_at=None)
+        self.assertEqual(self._window_plan(plan((cancelled,))), (first,))
+        other, = self._window_plan(plan((child,), parent_id="another-parent"))
+        self.assertEqual(other.candidate.change.after in near, original_is_near)
+
+    def test_neighbors_do_not_claim_existing_requests_or_change_sc_repairs(self):
+        from execution.cycle_candidates import CycleCandidate
+
+        parent = self._parent_snapshot("window-parent", "rank(ts_mean(close,22))")
+        key = parent.task.task_id
+        args = dict(eligible_parent_task_ids=(key,), completed_by_task_id={key: parent}, stage=LOCAL_POLISHING_STAGE)
+        pool, = self._pools(**args)
+        self.assertEqual(len(pool.nearby_windows), 2)
+        # Exercise both possible initial turns without relying on a particular parent hash.
+        turns = (pool, replace(pool, window_attempts=1))
+        options = [self._window_plan(p)[0].candidate for p in turns]
+        self.assertEqual(sum(x.change.after == "5" for x in options), 1)
+        short, long = pool.nearby_windows
+        excluded, = self._pools(**args, excluded_formula_fingerprints=frozenset({short.fingerprint}))
+        direction = CycleCandidate(exploration_candidate(long.expression), self.settings)
+        for attempts in (0, 1):
+            frozen, window = self._window_plan(replace(excluded, window_attempts=attempts), direction=(direction,))
+            self.assertEqual(frozen, direction)
+            self.assertEqual(window.candidate.change.after, "5")
+        repair, = self._pools(**args, self_correlation_references=(
+            SelfCorrelationReference(key, "rank(open)", "reference", .9),))
+        self.assertFalse(repair.nearby_windows)
+        self.assertEqual(self._window_plan(repair)[0].candidate.change.after, "5")
+
     def test_qualified_pool_only_generates_actions_usable_at_this_grade(self) -> None:
         parent = self._parent_snapshot(
             "parent-qualified",
@@ -974,6 +1055,7 @@ class ImprovementCandidatePoolTests(unittest.TestCase):
         eligible_parent_task_ids: tuple[str, ...],
         completed_by_task_id: dict[str, BacktestSnapshot],
         reserved_tasks: tuple[BacktestTaskRecord, ...] = (),
+        mutations: tuple[BacktestMutationRecord, ...] = (),
         excluded_formula_fingerprints: frozenset[str] = frozenset(),
         stage: str = STRUCTURAL_EVOLUTION_STAGE,
         self_correlation_references: tuple[SelfCorrelationReference, ...] = (),
@@ -1000,6 +1082,7 @@ class ImprovementCandidatePoolTests(unittest.TestCase):
             field_profiles=field_profiles,
             group_candidates=(),
             reserved_tasks=reserved_tasks,
+            mutations=mutations,
             excluded_formula_fingerprints=excluded_formula_fingerprints,
             self_correlation_references=self_correlation_references,
         )

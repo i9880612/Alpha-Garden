@@ -78,6 +78,12 @@ def build_parser() -> argparse.ArgumentParser:
     web.add_argument("--run-config", type=Path, default=Path("config/run.default.json"))
     web.add_argument("--env", type=Path, default=Path(".env"))
     web.add_argument("--assets", type=Path, default=Path("webui/dist"))
+    mcp = commands.add_parser("mcp", help="启动本地 MCP stdio 服务（只读查询、预检与金融逻辑库，不触发平台回测或提交）。")
+    mcp.add_argument("--read-only", action="store_true", help="仅提供只读查询与预检，禁用逻辑库写入。")
+    mcp.add_argument("--database", type=Path, default=Path("data/alpha_garden.sqlite3"))
+    mcp.add_argument("--settings", type=Path, default=Path("config/backtest.default.json"))
+    mcp.add_argument("--run-config", type=Path, default=Path("config/run.default.json"))
+    mcp.add_argument("--env", type=Path, default=Path(".env"))
     initialize = commands.add_parser(
         "init",
         help="初始化本地结构，并在平台目录缺失时同步字段和算子。",
@@ -314,6 +320,13 @@ def run(argv: Sequence[str] | None = None) -> int:
             print(f"网页服务启动失败：{exc}", file=sys.stderr)
             return 1
         return 0
+    if arguments.command == "mcp":
+        from alpha_garden.mcp import run_mcp_stdio_server
+        from execution.console import ConsolePaths
+        return run_mcp_stdio_server(
+            ConsolePaths(arguments.database, arguments.settings, arguments.run_config, arguments.env),
+            read_only=arguments.read_only,
+        )
     if arguments.command == "run":
         with run_progress_console():
             return _run_automated(arguments)

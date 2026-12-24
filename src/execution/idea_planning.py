@@ -91,8 +91,12 @@ def load_enabled_field_profiles(
     unavailable_note: str,
 ) -> tuple[FieldProfileSet, frozenset[str]] | None:
     """Profiles reconciled with today's catalog, plus the fields enabled for use."""
+    missing_file = False
     try:
         profiles = load_field_profiles(field_profiles_path(database_path))
+    except FileNotFoundError:
+        missing_file = True
+        profiles = FieldProfileSet.from_profiles(())
     except (OSError, ValueError) as exc:
         phase(cycle_number, 1, f"字段画像不可用（{exc}），{unavailable_note}")
         return None
@@ -101,14 +105,23 @@ def load_enabled_field_profiles(
                          record.coverage, record.description)
         for record in list_field_catalog(connection, context)
     ))
-    if reconciled.missing_field_ids or reconciled.added_field_ids:
-        phase(cycle_number, 1,
-              f"字段画像与平台目录核对：停用 {len(reconciled.missing_field_ids)} 个已消失字段，"
-              f"{len(reconciled.added_field_ids)} 个新字段已按规则画像")
     enabled = frozenset(
         profile.field_id for profile in reconciled.profiles.template_fields()
         if profile.tier in ENABLED_TIERS
     )
+    if missing_file:
+        if not enabled:
+            phase(cycle_number, 1, f"未发现本地字段画像文件且当前目录无可用规则字段，{unavailable_note}")
+            return None
+        phase(
+            cycle_number, 1,
+            f"未发现本地字段画像文件，已按规则画像启用 {len(enabled)} 个目录字段"
+            f"（共核对 {len(reconciled.added_field_ids)} 个信号字段）",
+        )
+    elif reconciled.missing_field_ids or reconciled.added_field_ids:
+        phase(cycle_number, 1,
+              f"字段画像与平台目录核对：停用 {len(reconciled.missing_field_ids)} 个已消失字段，"
+              f"{len(reconciled.added_field_ids)} 个新字段已按规则画像")
     return reconciled.profiles, enabled
 
 
