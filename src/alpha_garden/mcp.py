@@ -20,7 +20,7 @@ from evaluation.correlation import (
 from execution.catalog import load_generation_catalog
 from execution.console import ConsolePaths, ConsoleReader
 from execution.cycle_candidates import supported_formula_identities
-from execution.logic_library import library_page, preview_logic, save_logic
+from execution.logic_library import library_page, preview_logic, preview_logic_draft, save_logic
 from execution.quality_diagnosis import QualityDiagnosis
 from generation.formula import analyze_formula, formula_fingerprint, render_formula
 from generation.parser import FormulaSyntaxError, parse_formula
@@ -32,6 +32,7 @@ from persistence.catalog import FieldCatalogContext, get_platform_catalog_sync
 from persistence.console import read_console_database
 from persistence.pnl import list_pnl_series
 from persistence.submissions import list_platform_submitted_alphas
+from persistence.submitted_sync import SubmittedBaselineUnavailable, require_submitted_baseline
 from selection.formulas import formula_selection_candidate
 from selection.settings import choose_backtest_settings, load_backtest_settings_policy
 
@@ -43,6 +44,36 @@ _SERVER_INSTRUCTIONS = (
     "screening against synced submitted alphas, and financial logic library "
     "management. Never runs platform backtests or submits alphas."
 )
+
+
+_DRAFT_PROPERTIES = {
+    "name": {"type": "string"},
+    "hypothesis": {"type": "string"},
+    "claim": {
+        "type": "object",
+        "properties": {
+            "concept": {"type": "string"},
+            "behavior": {"type": "string", "enum": ["level", "change", "return", "abnormal_level", "volatility"]},
+            "horizon": {"type": "integer", "minimum": 0, "maximum": 2500},
+            "reference": {"type": "string", "enum": ["cross_section", "industry", "subindustry"]},
+            "direction": {"type": "string", "enum": ["positive", "negative"]},
+            "forecast": {"type": "integer", "minimum": 0, "maximum": 2500},
+            "condition": {
+                "type": ["object", "null"],
+                "properties": {
+                    "concept": {"type": "string"},
+                    "horizon": {"type": "integer", "minimum": 0, "maximum": 2500},
+                    "state": {"type": "string", "enum": ["high", "low"]},
+                    "effect": {"type": "string", "enum": ["strengthen", "weaken", "require", "reverse"]},
+                },
+                "required": ["concept", "horizon", "state", "effect"],
+                "additionalProperties": False,
+            },
+        },
+        "required": ["concept", "behavior", "horizon", "reference", "direction", "forecast"],
+        "additionalProperties": False,
+    },
+}
 
 
 class _McpConsoleReader(ConsoleReader):
@@ -59,6 +90,11 @@ class _McpConsoleReader(ConsoleReader):
         if sync is None or not sync.account_scope.strip():
             raise ValueError("mcp_account_scope_missing")
         return sync.account_scope.strip()
+
+
+def _pending_baseline(exc: SubmittedBaselineUnavailable) -> dict[str, Any]:
+    return {"state": "pending", "baseline_ready": False, "reason": str(exc).partition(":")[0],
+            "reference_count": None}
 
 
 def _sanitize_json(value: Any) -> Any:
@@ -101,6 +137,12 @@ def _bounded_int(arguments: Mapping[str, Any], key: str, *, default: int, minimu
     if type(value) is not int or value < minimum:
         raise ValueError(f"mcp_argument_invalid:{key}")
     return min(value, maximum)
+
+
+def _draft(arguments: dict[str, Any]) -> dict[str, Any]:
+    if set(arguments) != set(_DRAFT_PROPERTIES) or not isinstance(arguments["claim"], dict):
+        raise ValueError("console_logic_invalid")
+    return {**arguments, "claim": {"condition": None, **arguments["claim"]}}
 
 
 def _normalize_grade(raw: str) -> str:
@@ -201,7 +243,7 @@ class AlphaGardenMcpServer:
             (
                 {
                     "name": "list_seeds",
-                    "description": "List active signal seed roots or normal optimization frontier branches.",
+                    "description": "List all historical roots (including retired ones) or active normal branches. Use retired, not remaining attempts, to identify retirement.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -219,7 +261,7 @@ class AlphaGardenMcpServer:
             (
                 {
                     "name": "diagnose_quality",
-                    "description": "Aggregate backtest failure checks (Sharpe/Fitness/turnover/sub-universe) and local SC screening statistics.",
+                    "description": "Aggregate quality and local SC checks. If local_sc.baseline_ready is false, counts are null and correlation_records are omitted.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -238,7 +280,7 @@ class AlphaGardenMcpServer:
             (
                 {
                     "name": "validate_formula",
-                    "description": "Validate a FASTEXPR formula locally against synced fields, operators, typing rules, selection risk guards, and local duplicate history.",
+                    "description": "Validate FASTEXPR locally. tested_count counts attempts for this account and formula across settings. accepted_count and completed_count track actual outcomes.",
                     "inputSchema": {
                         "type": "object",
                         "properties": {"formula": {"type": "string"}},
@@ -282,11 +324,10 @@ class AlphaGardenMcpServer:
             (
                 {
                     "name": "preview_financial_logic",
-                    "description": "Preview up to 3 locally generated candidate expressions for a financial logic template ID without running backtests.",
+                    "description": "Preview up to 3 candidates. Supply either logic_id alone or an unsaved {name, hypothesis, claim}, never both. No writes or backtests.",
                     "inputSchema": {
                         "type": "object",
-                        "properties": {"logic_id": {"type": "string"}},
-                        "required": ["logic_id"],
+                        "properties": {"logic_id": {"type": "string"}, **_DRAFT_PROPERTIES},
                         "additionalProperties": False,
                     },
                     "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True},
@@ -296,37 +337,14 @@ class AlphaGardenMcpServer:
             (
                 {
                     "name": "save_financial_logic",
-                    "description": "Add a custom economic claim or toggle a financial logic template on/off in the local library. Disabled in --read-only mode.",
+                    "description": "Write only with explicit user approval. New claims are saved disabled. Enabling an ID separately requires a successful fresh preview.",
                     "inputSchema": {
                         "type": "object",
                         "description": "Provide either {id, enabled} to toggle an entry, or {name, hypothesis, claim} to add a custom logic.",
                         "properties": {
                             "id": {"type": "string"},
                             "enabled": {"type": "boolean"},
-                            "name": {"type": "string"},
-                            "hypothesis": {"type": "string"},
-                            "claim": {
-                                "type": "object",
-                                "properties": {
-                                    "concept": {"type": "string"},
-                                    "behavior": {"type": "string", "enum": ["level", "change", "return", "abnormal_level", "volatility"]},
-                                    "horizon": {"type": "integer", "minimum": 0, "maximum": 2500},
-                                    "reference": {"type": "string", "enum": ["cross_section", "industry", "subindustry"]},
-                                    "direction": {"type": "string", "enum": ["positive", "negative"]},
-                                    "forecast": {"type": "integer", "minimum": 0, "maximum": 2500},
-                                    "condition": {
-                                        "type": ["object", "null"],
-                                        "properties": {
-                                            "concept": {"type": "string"},
-                                            "horizon": {"type": "integer", "minimum": 0, "maximum": 2500},
-                                            "state": {"type": "string", "enum": ["high", "low"]},
-                                            "effect": {"type": "string", "enum": ["strengthen", "weaken", "require", "reverse"]},
-                                        },
-                                        "required": ["concept", "horizon", "state", "effect"],
-                                    },
-                                },
-                                "required": ["concept", "behavior", "horizon", "reference", "direction", "forecast", "condition"],
-                            },
+                            **_DRAFT_PROPERTIES,
                         },
                         "additionalProperties": False,
                     },
@@ -468,7 +486,6 @@ class AlphaGardenMcpServer:
         source = _require_str(arguments, "source", required=False)
         include_records = _optional_bool(arguments, "include_records", default=False)
         quality = self.diagnosis.quality(days=days, mode=mode, run_id=run_id, source=source)
-        correlation = self.diagnosis.correlation(days=days, mode=mode, run_id=run_id, source=source)
         result = {
             "configuration": quality["configuration"],
             "configurations": quality["configurations"],
@@ -483,16 +500,26 @@ class AlphaGardenMcpServer:
             "thresholds": quality["thresholds"],
             "reasons": quality["reasons"],
             "platform": quality["platform"],
-            "local_sc": {
-                "counts": correlation["counts"],
-                "reference_count": correlation["reference_count"],
-                "cutoff": correlation["cutoff"],
-                "minimum_intervals": correlation["minimum_intervals"],
-                "improvement_passed": correlation["improvement_passed"],
-            },
         }
         if include_records:
             result["quality_records"] = quality["records"][:50]
+        try:
+            correlation = self.diagnosis.correlation(
+                days=days, mode=mode, run_id=run_id, source=source,
+                configuration=quality["configuration"], require_baseline=True,
+            )
+        except SubmittedBaselineUnavailable as exc:
+            result["local_sc"] = {**_pending_baseline(exc), "counts": None, "improvement_passed": None}
+            return result
+        result["local_sc"] = {
+            "baseline_ready": True,
+            "counts": correlation["counts"],
+            "reference_count": correlation["reference_count"],
+            "cutoff": correlation["cutoff"],
+            "minimum_intervals": correlation["minimum_intervals"],
+            "improvement_passed": correlation["improvement_passed"],
+        }
+        if include_records:
             result["correlation_records"] = correlation["records"][:50]
         return result
 
@@ -506,6 +533,10 @@ class AlphaGardenMcpServer:
                 "canonical_formula": None,
                 "fingerprint": None,
                 "already_tested": False,
+                "tested_count": 0,
+                "planned_count": 0,
+                "accepted_count": 0,
+                "completed_count": 0,
                 "already_submitted": False,
                 "syntax_error": str(exc),
                 "validation_issues": [],
@@ -533,11 +564,9 @@ class AlphaGardenMcpServer:
                 candidate = formula_selection_candidate(expression, catalog, settings)
                 selection_rejections = list(candidate.rejection_reasons)
                 recommended_settings = settings.as_platform_dict()
-            tested_count = sum(
-                1
-                for task in list_backtest_tasks(connection)
-                if task.account_scope == scope and task.formula_fingerprint == fingerprint
-            )
+            matches = [task for task in list_backtest_tasks(connection)
+                       if task.account_scope == scope and task.formula_fingerprint == fingerprint]
+            tested_count = sum(task.was_attempted for task in matches)
             submitted = list_platform_submitted_alphas(connection, account_scope=scope)
             submitted_identities = supported_formula_identities(tuple(item.formula for item in submitted))
             already_submitted = fingerprint in submitted_identities.formula_fingerprints
@@ -547,6 +576,10 @@ class AlphaGardenMcpServer:
             "fingerprint": fingerprint,
             "already_tested": tested_count > 0,
             "tested_count": tested_count,
+            "planned_count": sum(task.status == "created" and not task.was_attempted for task in matches),
+            # A task between retries still has a recorded first remote acceptance.
+            "accepted_count": sum(task.remote_id is not None or task.platform_error_at is not None for task in matches),
+            "completed_count": sum(task.status == "completed" for task in matches),
             "already_submitted": already_submitted,
             "syntax_error": None,
             "validation_issues": issues,
@@ -565,6 +598,12 @@ class AlphaGardenMcpServer:
                 raise ValueError("mcp_task_not_found")
             if snapshot.task.status != "completed" or snapshot.result is None:
                 raise ValueError("mcp_task_not_completed")
+            try:
+                require_submitted_baseline(connection, account_scope=scope)
+            except SubmittedBaselineUnavailable as exc:
+                return {**_pending_baseline(exc), "task_id": task_id, "alpha_id": snapshot.task.platform_alpha_id,
+                        "compared_count": None, "max_correlation": None, "max_reference_alpha_id": None,
+                        "conflicts": None}
             references = list_platform_submitted_alphas(connection, account_scope=scope)
             alpha_ids = {ref.platform_alpha_id for ref in references if ref.platform_alpha_id}
             if snapshot.task.platform_alpha_id:
@@ -595,6 +634,7 @@ class AlphaGardenMcpServer:
             "task_id": task_id,
             "alpha_id": snapshot.task.platform_alpha_id,
             "state": state,
+            "baseline_ready": True,
             "reference_count": len(references),
             "compared_count": assessment.compared,
             "cutoff": CORRELATION_CUTOFF,
@@ -623,15 +663,28 @@ class AlphaGardenMcpServer:
         return result
 
     def _tool_preview_financial_logic(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        logic_id = _require_str(arguments, "logic_id")
-        return preview_logic(self.paths, self.reader.account_scope, logic_id)
+        scope = self.reader.account_scope
+        if set(arguments) == {"logic_id"}:
+            return preview_logic(self.paths, scope, _require_str(arguments, "logic_id"))
+        if set(arguments) != set(_DRAFT_PROPERTIES):
+            raise ValueError("mcp_expected_logic_id_or_draft")
+        return preview_logic_draft(self.paths, scope, _draft(arguments))
 
     def _tool_save_financial_logic(self, arguments: dict[str, Any]) -> dict[str, Any]:
         if self.read_only:
             raise ValueError("mcp_read_only")
-        if set(arguments) not in ({"id", "enabled"}, {"name", "hypothesis", "claim"}):
-            raise ValueError("console_logic_invalid")
-        return save_logic(self.paths, self.reader.account_scope, arguments)
+        scope = self.reader.account_scope
+        if set(arguments) == {"id", "enabled"}:
+            key = _require_str(arguments, "id")
+            enabled = arguments["enabled"]
+            if type(enabled) is not bool:
+                raise ValueError("mcp_argument_invalid:enabled")
+            if enabled:
+                preview = preview_logic(self.paths, scope, key)
+                if preview["status"] != "ready" or not preview["examples"]:
+                    raise ValueError(f"mcp_logic_preview_required:{preview['status']}")
+            return {**save_logic(self.paths, scope, {"id": key, "enabled": enabled}), "enabled": enabled}
+        return save_logic(self.paths, scope, _draft(arguments), enable_on_create=False)
 
 
 def _result_response(request_id: Any, result: dict[str, Any]) -> dict[str, Any]:

@@ -60,7 +60,7 @@ def library_page(paths, scope):
             "families": FAMILY_LABELS}
 
 
-def save_logic(paths, scope, payload):
+def save_logic(paths, scope, payload, *, enable_on_create=True):
     if set(payload) == {"id", "enabled"}:
         key, enabled = payload["id"], payload["enabled"]
         if not isinstance(key, str) or type(enabled) is not bool:
@@ -77,14 +77,14 @@ def save_logic(paths, scope, payload):
         return {"id": key}
     concepts = load_concepts(paths, scope)
     logic, payload = bind_logic(payload, concepts)
-    mapped = concepts.supports(logic.claim)
+    enabled = enable_on_create and concepts.supports(logic.claim)
     with edit_library(paths.database) as db:
         entries = logic_entries(db, scope)
         if logic.template_id in entries or logic.template_id in logical_ids(entries, concepts):
             raise ValueError("console_logic_duplicate")
-        store_logic(db, scope, logic.template_id, mapped,
+        store_logic(db, scope, logic.template_id, enabled,
                     {"version": 1, "logic": payload, "source": "manual", "evidence": {}})
-    return {"id": logic.template_id, "enabled": mapped}
+    return {"id": logic.template_id, "enabled": enabled}
 
 
 def preview_logic(paths, scope, key):
@@ -94,7 +94,18 @@ def preview_logic(paths, scope, key):
         if not entry or not entry[1]:
             raise ValueError("console_logic_not_found")
         rule = parse_logic(entry[1]["logic"])
+    return _preview(rule, *_inputs(paths, scope))
+
+
+def preview_logic_draft(paths, scope, payload):
+    """Bind an unsaved claim exactly as on creation, without opening the library for writing."""
     policy, catalog, loaded = _inputs(paths, scope)
+    concepts = ConceptIndex(usable_profiles(catalog, *loaded) if loaded else ())
+    rule, _ = bind_logic(payload, concepts)
+    return {"logic_id": rule.template_id, **_preview(rule, policy, catalog, loaded)}
+
+
+def _preview(rule, policy, catalog, loaded):
     if loaded is None:
         return {"status": "no_profiles", "examples": []}
     if rule.claim and not ConceptIndex(usable_profiles(catalog, *loaded)).supports(rule.claim):

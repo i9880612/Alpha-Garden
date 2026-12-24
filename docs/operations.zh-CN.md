@@ -109,7 +109,26 @@ alpha-garden storage prune --apply --retention-days 30 --vacuum
 
 - **严格权限边界**：MCP 仅暴露 **11 个本地工具**（研究概览、目录检索、公式列表与详情、种子查询、质量诊断、FASTEXPR 语法与选股风控校验、本地 SC 冲突检测，以及金融逻辑库列表/预览/写入），**不提供任何平台回测或正式提交工具**。
 - **只读分析**：加上 `--read-only` 后会关闭逻辑库写入；若只分析脱敏或导出的数据库而无 `.env`，服务会自动从已同步目录读取 `account_scope`。
-- **与研究主流程衔接**：AI Agent 提出新假设并通过 `save_financial_logic` / `validate_formula` 预检后，仍由用户通过 `alpha-garden run` 或网页控制台授权执行回测与提交。
+- **查询口径**　`check_local_sc` 和 `diagnose_quality` 复用运行前基线校验。全量同步未完成、参照记录缺失或已提交曲线缺失时，SC 返回 `baseline_ready=false`、`pending` 和原因，不报告通过。同步确认零提交且候选曲线可用时为 `no_references`。基线同步需要单独运行 `sync-submitted`。
+- **查重与退役**　`validate_formula` 按同账号、同公式跨设置统计。仅创建、送测前取消不算测试。分别查看 `planned_count`、`tested_count`、`accepted_count`、`completed_count`，这些数量不能相加。`list_seeds` 的 `roots` 保留历史根，退役以 `retired` 为准，`normal` 仅列普通研究活跃分支。
+- **金融逻辑**　向 `preview_financial_logic` 传 `logic_id` 或未入库的 `name`、`hypothesis`、`claim`。无条件时可省略 `claim.condition` 或填 `null`。只读预览返回最多三个示例。经授权用 `save_financial_logic` 保存的草稿默认停用。另行明确启用时传 `{"id":"逻辑编号","enabled":true}`，系统用当前目录重新预览，无法生成有效样例就拒绝启用。网页原有的手工添加方式保持不变。
+
+### Codex 本地接入
+
+原生安装可在项目根目录用 PowerShell 注册。以下示例使用当前 Python 解释器和绝对路径，不把凭据写入命令行。纯分析可在末尾加 `--read-only`。Docker 命名卷与宿主机的数据库相互独立。
+
+```powershell
+$root = (Get-Location).Path
+codex mcp add alpha-garden --env "PYTHONPATH=$root/src" -- (Get-Command python.exe).Source -X utf8 -B -P -m alpha_garden.cli mcp --database "$root/data/alpha_garden.sqlite3" --settings "$root/config/backtest.default.json" --run-config "$root/config/run.default.json" --env "$root/.env"
+codex mcp get alpha-garden
+```
+
+将仓库中的 `skills/alpha-garden` 目录安装到 Codex 的个人技能目录后，在新会话中使用 `$alpha-garden`。若保留写工具，可在 Codex 用户配置中单独设置写入确认。
+
+```toml
+[mcp_servers.alpha-garden.tools.save_financial_logic]
+approval_mode = "prompt"
+```
 
 ---
 

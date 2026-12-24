@@ -103,6 +103,8 @@ alpha-garden web                                            # 打开 http://127.
 
 ## AI Agent & MCP 接入
 
+Codex 用户请看[本地接入步骤](docs/operations.zh-CN.md#codex-本地接入)。下面的 JSON 适合使用 `mcpServers` 的客户端，示例以仓库根目录为工作目录。可直接预览未入库的金融假设。MCP 保存的新逻辑默认停用，启用时重新验证。
+
 Alpha Garden 内置**零第三方依赖的 stdio MCP Server**（`alpha-garden mcp`）与便携技能文件 [skills/alpha-garden/SKILL.md](skills/alpha-garden/SKILL.md)，可无缝接入 **OpenAI Codex、Cursor、Windsurf、Gemini CLI、Antigravity** 等支持 MCP 的客户端：
 
 ```json

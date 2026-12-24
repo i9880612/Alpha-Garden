@@ -17,6 +17,7 @@ from persistence.console import read_console_database
 from persistence.console_analysis import quality_checks, quality_facts
 from persistence.pnl import list_pnl_series
 from persistence.submissions import list_platform_submitted_alphas
+from persistence.submitted_sync import require_submitted_baseline
 from worldquant.backtests import STANDARD_NON_SC_CHECK_NAMES
 
 
@@ -34,7 +35,7 @@ class QualityDiagnosis:
     def __init__(self, reader):
         self.reader = reader
 
-    def _scope(self, connection, *, days="30", mode="all", run_id="", source="", configuration=""):
+    def _scope(self, connection, account, *, days="30", mode="all", run_id="", source="", configuration=""):
         if days not in {"7", "15", "30", "all"} or mode not in {"all", "normal", "optimization", "unassigned"}:
             raise ValueError("console_analysis_filter_invalid")
         if source not in {"", "exploration", "mutation", "sc", "reversal"} or len(run_id) > 128:
@@ -44,7 +45,7 @@ class QualityDiagnosis:
         now = datetime.now().astimezone()
         tomorrow = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
         since = None if days == "all" else (tomorrow - timedelta(days=int(days))).isoformat()
-        rows = quality_facts(connection, self.reader.account_scope, since=since, until=tomorrow.isoformat())
+        rows = quality_facts(connection, account, since=since, until=tomorrow.isoformat())
         runs = sorted({r["run_id"] for r in rows if r["run_id"]})
         configurations = {}
         selected = []
@@ -69,10 +70,11 @@ class QualityDiagnosis:
         }
 
     def quality(self, **filters):
+        account = self.reader.account_scope
         with read_console_database(self.reader.paths.database) as connection:
-            rows, scope = self._scope(connection, **filters)
+            rows, scope = self._scope(connection, account, **filters)
             completed = [r for r in rows if r["status"] == "completed"]
-            checks = quality_checks(connection, self.reader.account_scope, [r["task_id"] for r in completed])
+            checks = quality_checks(connection, account, [r["task_id"] for r in completed])
         records, thresholds = [], set()
         threshold_count = 0
         reasons = {name: Counter() for name in STANDARD_NON_SC_CHECK_NAMES}
@@ -109,19 +111,23 @@ class QualityDiagnosis:
                 "reasons": sorted(failure_rows, key=lambda r: (-r["failed"], r["name"])),
                 "platform": dict(platform)}
 
-    def correlation(self, **filters):
+    def correlation(self, *, require_baseline=False, **filters):
+        account = self.reader.account_scope
         with read_console_database(self.reader.paths.database) as connection:
-            rows, scope = self._scope(connection, **filters)
+            if require_baseline:
+                require_submitted_baseline(connection, account_scope=account)
+            rows, scope = self._scope(connection, account, **filters)
             ids = frozenset(r["task_id"] for r in rows if r["status"] == "completed")
             snapshots = list_completed_backtests(connection, task_ids=ids)
-            references = list_platform_submitted_alphas(connection, account_scope=self.reader.account_scope)
+            references = list_platform_submitted_alphas(connection, account_scope=account)
             alphas = frozenset(s.task.platform_alpha_id for s in snapshots if s.task.platform_alpha_id)
-            series = list_pnl_series(connection, account_scope=self.reader.account_scope,
+            series = list_pnl_series(connection, account_scope=account,
                                     platform_alpha_ids=alphas | frozenset(r.platform_alpha_id for r in references))
         correlations = PnlCorrelations(series)
         records = []
         for snapshot in snapshots:
-            assessment = assess_seed_correlation(snapshot, references, series, correlations=correlations)
+            assessment = assess_seed_correlation(snapshot, references, series, correlations=correlations,
+                                                 require_candidate_curve=require_baseline)
             evidence = asdict(assessment)
             high_pairs, improved_pairs = 0, 0
             if assessment.state != "submitted":
@@ -133,7 +139,7 @@ class QualityDiagnosis:
                         high_pairs += 1
                         improved_pairs += correlation_check(value, snapshot.result.sharpe, submitted_sharpe(ref.raw_payload)) == "passed"
             # No submitted references is not evidence of low correlation.
-            evidence["state"] = "no_references" if not references else assessment.state
+            evidence["state"] = "no_references" if not references and assessment.state == "passed" else assessment.state
             evidence.update(task_id=snapshot.task.task_id, high_pairs=high_pairs, improved_pairs=improved_pairs)
             records.append(evidence)
         return {"configuration": scope["configuration"], "records": records,

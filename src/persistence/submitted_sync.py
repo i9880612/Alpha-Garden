@@ -8,6 +8,10 @@ from persistence.submissions import list_platform_submitted_alphas
 from persistence.pnl import pnl_capture_states
 
 
+class SubmittedBaselineUnavailable(ValueError):
+    """A complete account-scoped SC comparison cannot be established yet."""
+
+
 def initialize_submitted_sync_schema(connection) -> None:
     connection.execute("""CREATE TABLE IF NOT EXISTS platform_submitted_alpha_syncs (
         account_scope TEXT PRIMARY KEY CHECK (length(trim(account_scope)) > 0),
@@ -42,12 +46,12 @@ def require_submitted_baseline(connection, *, account_scope: str) -> None:
     row = connection.execute("SELECT alpha_ids_json FROM platform_submitted_alpha_syncs WHERE account_scope=?",
                              (account_scope,)).fetchone() if exists else None
     if row is None:
-        raise ValueError("submitted_baseline_incomplete:run sync-submitted first")
+        raise SubmittedBaselineUnavailable("submitted_baseline_incomplete:run sync-submitted first")
     stored = {record.platform_alpha_id for record in
               list_platform_submitted_alphas(connection, account_scope=account_scope)}
     # Locally confirmed submissions may extend the last complete scan.
     if not set(json.loads(row[0])) <= stored:
-        raise ValueError("submitted_baseline_record_missing")
+        raise SubmittedBaselineUnavailable("submitted_baseline_record_missing")
     _require_captured_pnl(connection, account_scope, stored)
 
 
@@ -55,4 +59,4 @@ def _require_captured_pnl(connection, account_scope, alpha_ids) -> None:
     captured = {alpha for alpha, (ready, _) in pnl_capture_states(
         connection, account_scope=account_scope, platform_alpha_ids=frozenset(alpha_ids)).items() if ready}
     if not alpha_ids <= captured:
-        raise ValueError("submitted_baseline_pnl_incomplete:run sync-submitted first")
+        raise SubmittedBaselineUnavailable("submitted_baseline_pnl_incomplete:run sync-submitted first")

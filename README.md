@@ -107,6 +107,8 @@ Alpha Garden ships defaults for `EQUITY / USA / TOP3000 / delay=1` in [config/ba
 
 ## AI Agent & MCP Integration
 
+For Codex, see [local setup](docs/operations.zh-CN.md#codex-本地接入). The JSON example below assumes a client using `mcpServers` with the repository root as its working directory. Draft claims can be previewed without saving. MCP saves new entries disabled and revalidates them on explicit activation.
+
 Alpha Garden includes a **zero-dependency stdio MCP server** (`alpha-garden mcp`) and a portable **Agent Skill** at [skills/alpha-garden/SKILL.md](skills/alpha-garden/SKILL.md) for **OpenAI Codex, Cursor, Windsurf, Gemini CLI, Antigravity**, and any standard MCP client.
 
 ```json

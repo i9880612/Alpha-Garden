@@ -67,7 +67,8 @@ class ConsoleReader:
             action = row.pop("action")
             row["source"] = _source(action)
             row["attempts_used"] = counts[row["task_id"]]
-            row["attempts_remaining"] = (0 if row["task_id"] in retired
+            row["retired"] = row["task_id"] in retired
+            row["attempts_remaining"] = (0 if row["retired"]
                                          else max(0, PARENT_ATTEMPT_BUDGET - row["attempts_used"]))
             row["detail_available"] = True
             assessment = _assess_check(row)

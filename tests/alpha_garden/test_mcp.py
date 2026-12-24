@@ -16,16 +16,24 @@ from alpha_garden.cli import run as cli_run
 from alpha_garden.mcp import AlphaGardenMcpServer, run_mcp_stdio_server
 from execution.backtests import (
     apply_backtest_detail,
+    cancel_unsubmitted_backtest_task,
     prepare_backtest_task,
     record_backtest_yearly_stats,
     record_submission_accepted,
+    record_submission_unknown,
 )
 from execution.console import ConsolePaths
+from persistence.backtests import BacktestMutationRecord, create_backtest_mutation, get_backtest_task
 from persistence.database import open_database
+from persistence.logic_library import library_path, read_library
+from persistence.platform_retries import record_platform_retry
 from persistence.pnl import save_pnl_series
 from persistence.schema import initialize_database_schema
+from persistence.seeds import SignalSeedRecord, create_signal_seed
+from persistence.submitted_sync import complete_submitted_sync, invalidate_submitted_sync
 from persistence.submissions import PlatformSubmittedAlphaRecord, record_platform_submitted_alphas
 from tests.execution.test_idea_planning import ACCOUNT, SYNCED_AT, install_catalog
+from tests.execution.test_retirement import submit
 from tests.learning.test_seed_correlation import independent_series, series
 from worldquant.backtests import BacktestCheck, BacktestDetail, BacktestYearlyStat, STANDARD_REGULAR_CHECK_NAMES
 
@@ -82,6 +90,7 @@ def _setup_workspace(root: Path, *, with_env: bool = True) -> ConsolePaths:
             ),
         ))
         save_pnl_series(connection, series("SUB-REF-1", ref_curve, account=ACCOUNT))
+        complete_submitted_sync(connection, account_scope=ACCOUNT, alpha_ids=("SUB-REF-1",), completed_at=SYNCED_AT)
 
         checks = tuple(BacktestCheck(name, "PASS", None, None, None) for name in STANDARD_REGULAR_CHECK_NAMES)
         yearly = (
@@ -228,6 +237,7 @@ class AlphaGardenMcpTests(unittest.TestCase):
 
         dup_tested = _call_tool(self.server, "validate_formula", {"formula": "rank(close)"})["structuredContent"]
         self.assertTrue(dup_tested["already_tested"])
+        self.assertEqual(dup_tested["completed_count"], 1)
         self.assertFalse(dup_tested["already_submitted"])
 
         dup_submitted = _call_tool(self.server, "validate_formula", {"formula": "rank(vwap)"})["structuredContent"]
@@ -260,11 +270,90 @@ class AlphaGardenMcpTests(unittest.TestCase):
         # Zero submitted references with a valid curve reports "no_references", never "passed".
         with open_database(self.paths.database) as connection:
             connection.execute("DELETE FROM platform_submitted_alphas")
+            complete_submitted_sync(connection, account_scope=ACCOUNT, alpha_ids=(), completed_at=SYNCED_AT)
             connection.commit()
         no_refs = _call_tool(self.server, "check_local_sc", {"task_id": by_alpha["ALPHA-2"]})["structuredContent"]
         self.assertEqual(no_refs["state"], "no_references")
         no_refs_missing_curve = _call_tool(self.server, "check_local_sc", {"task_id": by_alpha["ALPHA-3"]})["structuredContent"]
         self.assertEqual(no_refs_missing_curve["state"], "pending")
+        diagnostic = _call_tool(self.server, "diagnose_quality", {"days": "all"})["structuredContent"]
+        self.assertEqual(diagnostic["local_sc"]["counts"], {"no_references": 2, "pending": 1})
+
+    def test_incomplete_scan_cannot_report_passes_even_with_a_visible_reference(self):
+        with open_database(self.paths.database) as db:
+            key = db.execute("SELECT task_id FROM backtest_tasks WHERE platform_alpha_id='ALPHA-2'").fetchone()[0]
+            complete_submitted_sync(db, account_scope="other", alpha_ids=(), completed_at=SYNCED_AT)
+            invalidate_submitted_sync(db, account_scope=ACCOUNT)
+
+        def check_pending(reason):
+            single = _call_tool(self.server, "check_local_sc", {"task_id": key})["structuredContent"]
+            self.assertEqual((single["state"], single["reason"]), ("pending", reason))
+            self.assertIsNone(single["max_correlation"])
+            result = _call_tool(self.server, "diagnose_quality", {"days": "all", "include_records": True})["structuredContent"]
+            self.assertEqual(result["completed"], 3)
+            self.assertEqual(result["local_sc"]["reason"], reason)
+            self.assertIsNone(result["local_sc"]["counts"])
+            self.assertNotIn("correlation_records", result)
+
+        check_pending("submitted_baseline_incomplete")
+        with open_database(self.paths.database) as db:
+            complete_submitted_sync(db, account_scope=ACCOUNT, alpha_ids=("SUB-REF-1",), completed_at=SYNCED_AT)
+            db.execute("DELETE FROM platform_pnl_series WHERE platform_alpha_id='SUB-REF-1'")
+        check_pending("submitted_baseline_pnl_incomplete")
+        with open_database(self.paths.database) as db:
+            db.execute("DELETE FROM platform_submitted_alphas")
+        check_pending("submitted_baseline_record_missing")
+
+    def test_duplicate_history_distinguishes_plans_attempts_and_completed_results(self):
+        formula = "ts_mean(close,22)"
+
+        def check(planned, attempted, accepted, completed):
+            result = _call_tool(self.server, "validate_formula", {"formula": formula})["structuredContent"]
+            self.assertEqual((result["planned_count"], result["tested_count"], result["accepted_count"],
+                              result["completed_count"]), (planned, attempted, accepted, completed))
+            self.assertEqual(result["already_tested"], attempted > 0)
+
+        with open_database(self.paths.database) as db:
+            def create(n, scope=ACCOUNT):
+                return prepare_backtest_task(db, account_scope=scope, formula=formula,
+                                             settings={"delay": 1, "decay": n}, created_at=SYNCED_AT).task.task_id
+            first = create(1)
+            cancel_unsubmitted_backtest_task(db, create(2), observed_at=SYNCED_AT)
+            record_submission_accepted(db, create(1, "other"), remote_id="elsewhere", observed_at=SYNCED_AT)
+        check(1, 0, 0, 0)
+        with open_database(self.paths.database) as db:
+            record_submission_unknown(db, first, observed_at=SYNCED_AT)
+        check(0, 1, 0, 0)
+        with open_database(self.paths.database) as db:
+            record_submission_accepted(db, first, remote_id="sim-new", observed_at=SYNCED_AT)
+            record_platform_retry(db, task_id=create(3), first_remote_id="sim-old",
+                                  failure_message="platform error", retried_at=SYNCED_AT)
+        check(0, 2, 2, 0)
+
+    def test_retired_root_is_labelled_and_not_offered_as_a_normal_branch(self):
+        with open_database(self.paths.database) as db:
+            key = db.execute("SELECT task_id FROM backtest_tasks WHERE platform_alpha_id='ALPHA-2'").fetchone()[0]
+            create_signal_seed(db, SignalSeedRecord(key, SYNCED_AT))
+            submit(db, get_backtest_task(db, key))
+        roots = _call_tool(self.server, "list_seeds", {"mode": "roots"})["structuredContent"]
+        self.assertTrue(roots["items"][0]["retired"])
+        self.assertEqual(roots["items"][0]["attempts_remaining"], 0)
+        active = _call_tool(self.server, "list_seeds", {"mode": "normal"})["structuredContent"]
+        self.assertEqual(active["items"], [])
+
+    def test_exhausted_unsubmitted_root_is_not_retired(self):
+        with open_database(self.paths.database) as db:
+            parent = db.execute("SELECT task_id FROM backtest_tasks WHERE platform_alpha_id='ALPHA-2'").fetchone()[0]
+            create_signal_seed(db, SignalSeedRecord(parent, SYNCED_AT))
+            for i in range(20):
+                child = prepare_backtest_task(db, account_scope=ACCOUNT, formula=f"ts_mean(returns,{i+2})",
+                    settings={"delay": 1, "neutralization": "SUBINDUSTRY"}, created_at=SYNCED_AT).task
+                create_backtest_mutation(db, BacktestMutationRecord(
+                    child.task_id, parent, "structural", "formula", "rank(returns)", child.formula))
+                record_submission_accepted(db, child.task_id, remote_id=f"spent-{i}", observed_at=SYNCED_AT)
+        root, = _call_tool(self.server, "list_seeds", {"mode": "roots"})["structuredContent"]["items"]
+        self.assertEqual(root["attempts_remaining"], 0)
+        self.assertFalse(root["retired"])
 
     def test_financial_logic_tools_and_read_only_guard(self):
         # Cold start without field-profiles.json still works via rule profiling.
@@ -276,27 +365,54 @@ class AlphaGardenMcpTests(unittest.TestCase):
         self.assertEqual(preview["status"], "ready")
         self.assertTrue(preview["examples"])
 
-        saved = _call_tool(self.server, "save_financial_logic", {
+        draft = {
             "name": "周度反转测试",
             "hypothesis": "短期涨幅过大后次周倾向回落。",
             "claim": {
                 "concept": "股价", "behavior": "return", "horizon": 5,
-                "reference": "cross_section", "direction": "negative", "forecast": 5, "condition": None,
+                "reference": "cross_section", "direction": "negative", "forecast": 5,
             },
-        })
+        }
+        ro_server = AlphaGardenMcpServer(self.paths, read_only=True)
+        preview = _call_tool(ro_server, "preview_financial_logic", draft)["structuredContent"]
+        self.assertEqual(preview["status"], "ready")
+        self.assertTrue(preview["examples"])
+        mixed = _call_tool(ro_server, "preview_financial_logic", {**draft, "logic_id": "reversal"})
+        self.assertEqual(mixed["structuredContent"]["error"], "mcp_expected_logic_id_or_draft")
+        self.assertFalse(library_path(self.paths.database).exists())
+        saved = _call_tool(self.server, "save_financial_logic", {
+            **draft, "claim": {**draft["claim"], "condition": None}})
         self.assertFalse(saved["isError"])
         new_id = saved["structuredContent"]["id"]
-        self.assertTrue(saved["structuredContent"]["enabled"])
+        self.assertEqual(new_id, preview["logic_id"])
+        self.assertFalse(saved["structuredContent"]["enabled"])
+        self.assertFalse(read_library(self.paths.database, ACCOUNT)[new_id][0])
+        existing = _call_tool(ro_server, "preview_financial_logic", {"logic_id": new_id})["structuredContent"]
+        self.assertEqual(existing["examples"], preview["examples"])
+        enabled = _call_tool(self.server, "save_financial_logic", {"id": new_id, "enabled": True})
+        self.assertFalse(enabled["isError"])
+        self.assertTrue(read_library(self.paths.database, ACCOUNT)[new_id][0])
 
         toggled = _call_tool(self.server, "save_financial_logic", {"id": new_id, "enabled": False})
         self.assertFalse(toggled["isError"])
 
-        ro_server = AlphaGardenMcpServer(self.paths, read_only=True)
+        unknown = {**draft, "claim": {**draft["claim"], "concept": "无匹配测试指标"}}
+        unknown_id = _call_tool(self.server, "save_financial_logic", unknown)["structuredContent"]["id"]
+        denied = _call_tool(self.server, "save_financial_logic", {"id": unknown_id, "enabled": True})
+        self.assertTrue(denied["isError"])
+        self.assertFalse(read_library(self.paths.database, ACCOUNT)[unknown_id][0])
+        for bad in ({**draft, "enabled": True}, {"id": new_id, "enabled": None}):
+            self.assertTrue(_call_tool(self.server, "save_financial_logic", bad)["isError"])
+        self.assertFalse(read_library(self.paths.database, ACCOUNT)[new_id][0])
         ro_names = [tool["name"] for tool in ro_server.list_tools()]
         self.assertNotIn("save_financial_logic", ro_names)
         denied = _call_tool(ro_server, "save_financial_logic", {"id": "reversal", "enabled": False})
         self.assertTrue(denied["isError"])
         self.assertIn("mcp_read_only", denied["content"][0]["text"])
+        for enabled in (False, True):
+            response = _call_tool(self.server, "save_financial_logic", {"id": "reversal", "enabled": enabled})
+            self.assertFalse(response["isError"])
+            self.assertEqual(read_library(self.paths.database, ACCOUNT)["reversal"][0], enabled)
 
     def test_stdio_stream_and_cli_help(self):
         stdin = io.StringIO(

@@ -145,8 +145,10 @@ Add `--read-only` to disable `save_financial_logic` when inspecting a read-only 
 | `validate_formula` | Read-only | Check FASTEXPR syntax, catalog types, selection risk rules, settings, and local duplicates |
 | `check_local_sc` | Read-only | Screen a completed `task_id` against synced submitted PnL (`0.7` / `+10%` Sharpe rule) |
 | `list_financial_logics` | Read-only | List built-in/custom logic templates and recognized economic concepts |
-| `preview_financial_logic` | Read-only | Generate up to 3 candidate formulas locally for a logic template |
-| `save_financial_logic` | Local write | Add a structured economic claim or toggle a template (disabled under `--read-only`) |
+| `preview_financial_logic` | Read-only | Preview an existing ID or an unsaved claim. Omit `condition` or pass `null` if unused. |
+| `save_financial_logic` | Local write | Save a disabled draft or explicitly toggle an ID. Enabling requires a fresh successful preview. Unavailable under `--read-only`. |
+
+SC remains pending if the account baseline is incomplete. A confirmed empty baseline with usable candidate PnL returns `no_references`. Use `retired` to distinguish retirement from exhausted attempts. Formula history reports attempts, platform acceptances and completions separately. A planned task alone does not count as tested.
 
 ---
 
