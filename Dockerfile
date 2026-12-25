@@ -7,6 +7,7 @@ COPY webui/ ./
 RUN pnpm build
 
 FROM python:3.13-slim-bookworm
+LABEL org.opencontainers.image.licenses="LicenseRef-MITNC-1.1"
 ENV PYTHONPATH=/app/src PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 WORKDIR /app
 COPY LICENSE ./

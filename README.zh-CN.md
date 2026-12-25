@@ -7,7 +7,7 @@
 [![CI](https://github.com/i9880612/Alpha-Garden/actions/workflows/ci.yml/badge.svg)](https://github.com/i9880612/Alpha-Garden/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 [![MCP Ready](https://img.shields.io/badge/MCP-zero--dependency-green.svg)](#ai-agent--mcp-接入)
-[![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-lightgrey.svg)](LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/license-MITNC--1.1-lightgrey.svg)](LICENSE)
 
 Alpha Garden 是面向 **WorldQuant BRAIN** 的**无人值守本地公式研究工作台**：零第三方 Python 依赖的研究引擎负责批量探索、定向变异、回测与严格 **本地自相关性（SC）治理**；配合中英文网页控制台与内置 **MCP Server + Agent Skill**，让你可以用 AI Agent 辅助诊断短板、提出金融逻辑并做本地预检，再安全地持续挖矿。
 
@@ -194,4 +194,4 @@ Alpha Garden 内置**零第三方依赖的 stdio MCP Server**（`alpha-garden mc
 
 ## 许可证
 
-Alpha Garden 采用 [MIT + NO CLAUDE 许可证（MITNC-1.0）](LICENSE)，源码公开。许可证第 2 条将 Anthropic, PBC 及该条定义的其他主体排除在授权范围之外。其他用户可在遵守许可条款的前提下使用、修改和分发本软件，包括商业使用。
+Alpha Garden 采用 [MIT + No Capture 许可证（MITNC-1.1）](LICENSE)，源码公开（非 OSI 开源协议）。许可证第 2 条基于不对称研究限制或不对称 VIP 准入行为排除了其定义的受限主体（Excluded Party）。其他用户可在遵守许可条款的前提下使用、修改和分发本软件，包括商业使用。

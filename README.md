@@ -7,7 +7,7 @@
 [![CI](https://github.com/i9880612/Alpha-Garden/actions/workflows/ci.yml/badge.svg)](https://github.com/i9880612/Alpha-Garden/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
 [![MCP Ready](https://img.shields.io/badge/MCP-zero--dependency-green.svg)](#ai-agent--mcp-integration)
-[![License: MITNC-1.0](https://img.shields.io/badge/license-MITNC--1.0-lightgrey.svg)](LICENSE)
+[![License: MITNC-1.1](https://img.shields.io/badge/license-MITNC--1.1-lightgrey.svg)](LICENSE)
 
 Alpha Garden is an **unattended local research workspace** for **WorldQuant BRAIN**: a deterministic Python research engine explores, mutates, backtests, and pre-screens formulas with strict **local self-correlation (SC) control** and **anti-overfitting combo checks**, paired with a bilingual web console and a **zero-dependency MCP Server** for AI agents.
 
@@ -198,4 +198,4 @@ Explore (27 logic templates + random probes) → Independent signals become seed
 
 ## License
 
-Alpha Garden is source-available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Section 2 excludes Anthropic, PBC and the other parties it defines. Other users may use, modify, and distribute the software, including commercially, subject to the license terms.
+Alpha Garden is source-available (not OSI Open Source) under the [MIT + No Capture License (MITNC-1.1)](LICENSE). Section 2 excludes entities defined as Excluded Parties based on asymmetric research restriction or VIP gating conduct. Other users may use, modify, and distribute the software, including commercially, subject to the license terms.
